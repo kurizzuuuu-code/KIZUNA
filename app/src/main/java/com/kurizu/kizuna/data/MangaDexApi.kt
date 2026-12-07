@@ -1,0 +1,295 @@
+package com.kurizu.kizuna.data
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.time.Instant
+import java.util.concurrent.TimeUnit
+
+data class RemoteManga(
+    val id: String,
+    val title: String,
+    val author: String,
+    val description: String,
+    val coverUrl: String,
+    val tags: List<String>,
+    val publicationStatus: String,
+    val year: String
+)
+
+data class RemoteChapter(
+    val id: String,
+    val title: String,
+    val number: String,
+    val pages: Int,
+    val publishedAt: String
+)
+
+class MangaDexApi {
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(45, TimeUnit.SECONDS)
+        .build()
+
+    private val base = "https://api.mangadex.org".toHttpUrl()
+
+    suspend fun popular(offset: Int = 0, includeNsfw: Boolean = false): List<RemoteManga> = withContext(Dispatchers.IO) {
+        val url = base.newBuilder()
+            .addPathSegments("manga")
+            .addQueryParameter("limit", "24")
+            .addQueryParameter("offset", offset.toString())
+            .addQueryParameter("includes[]", "cover_art")
+            .addQueryParameter("includes[]", "author")
+            .addQueryParameter("contentRating[]", "safe")
+            .addQueryParameter("contentRating[]", "suggestive")
+            .apply {
+                if (includeNsfw) {
+                    addQueryParameter("contentRating[]", "erotica")
+                    addQueryParameter("contentRating[]", "pornographic")
+                }
+            }
+            .addQueryParameter("availableTranslatedLanguage[]", "en")
+            .addQueryParameter("hasAvailableChapters", "true")
+            .addQueryParameter("order[followedCount]", "desc")
+            .build()
+        parseMangaList(requestJson(url.toString()))
+    }
+
+    suspend fun search(query: String, offset: Int = 0, includeNsfw: Boolean = false): List<RemoteManga> = withContext(Dispatchers.IO) {
+        if (query.isBlank()) return@withContext popular(offset, includeNsfw)
+        val url = base.newBuilder()
+            .addPathSegments("manga")
+            .addQueryParameter("limit", "24")
+            .addQueryParameter("offset", offset.toString())
+            .addQueryParameter("title", query.trim())
+            .addQueryParameter("includes[]", "cover_art")
+            .addQueryParameter("includes[]", "author")
+            .addQueryParameter("contentRating[]", "safe")
+            .addQueryParameter("contentRating[]", "suggestive")
+            .apply {
+                if (includeNsfw) {
+                    addQueryParameter("contentRating[]", "erotica")
+                    addQueryParameter("contentRating[]", "pornographic")
+                }
+            }
+            .addQueryParameter("availableTranslatedLanguage[]", "en")
+            .addQueryParameter("hasAvailableChapters", "true")
+            .addQueryParameter("order[relevance]", "desc")
+            .build()
+        parseMangaList(requestJson(url.toString()))
+    }
+
+    /**
+     * Mihon shows every chapter the source can serve. MangaDex frequently has
+     * titles with no English scanlation but plenty of readable chapters in other
+     * languages, so fall back to an unfiltered feed instead of reporting the
+     * title as unreadable.
+     */
+    suspend fun chapters(mangaId: String): List<RemoteChapter> = withContext(Dispatchers.IO) {
+        val english = requestChapters(mangaId, "en")
+        if (english.isNotEmpty()) english else requestChapters(mangaId, null)
+    }
+
+    private fun requestChapters(mangaId: String, language: String?): List<RemoteChapter> {
+        val url = base.newBuilder()
+            .addPathSegments("manga/$mangaId/feed")
+            .addQueryParameter("limit", "500")
+            .apply { if (language != null) addQueryParameter("translatedLanguage[]", language) }
+            .addQueryParameter("order[chapter]", "desc")
+            .addQueryParameter("includeExternalUrl", "0")
+            .addQueryParameter("includeFutureUpdates", "0")
+            .addQueryParameter("contentRating[]", "safe")
+            .addQueryParameter("contentRating[]", "suggestive")
+            .addQueryParameter("contentRating[]", "erotica")
+            .addQueryParameter("contentRating[]", "pornographic")
+            .build()
+        val json = requestJson(url.toString())
+        val data = json.optJSONArray("data") ?: return emptyList()
+        val chapters = mutableListOf<RemoteChapter>()
+        val seenNumbers = mutableSetOf<String>()
+        for (i in 0 until data.length()) {
+            val item = data.optJSONObject(i) ?: continue
+            val attrs = item.optJSONObject("attributes") ?: continue
+            val external = attrs.optString("externalUrl")
+            if (external.isNotBlank()) continue
+            val pages = attrs.optInt("pages", 0)
+            if (pages <= 0) continue
+            val number = attrs.optString("chapter")
+            val lang = attrs.optString("translatedLanguage")
+            val dedupeKey = "$number|$lang"
+            if (number.isNotBlank() && !seenNumbers.add(dedupeKey)) continue
+            val title = attrs.optString("title")
+            chapters += RemoteChapter(
+                id = item.optString("id"),
+                title = title,
+                number = number,
+                pages = pages,
+                publishedAt = attrs.optString("publishAt")
+            )
+            if (chapters.size >= 500) break
+        }
+        return chapters
+    }
+
+    suspend fun pages(chapterId: String): List<String> = withContext(Dispatchers.IO) {
+        val url = base.newBuilder()
+            .addPathSegments("at-home/server/$chapterId")
+            .build()
+        val json = requestJson(url.toString())
+        val baseUrl = json.optString("baseUrl")
+        val chapter = json.optJSONObject("chapter") ?: return@withContext emptyList()
+        val hash = chapter.optString("hash")
+        val data = chapter.optJSONArray("data") ?: return@withContext emptyList()
+        if (baseUrl.isBlank() || hash.isBlank()) return@withContext emptyList()
+        (0 until data.length()).mapNotNull { index ->
+            data.optString(index).takeIf { it.isNotBlank() }?.let { file ->
+                "$baseUrl/data/$hash/$file"
+            }
+        }
+    }
+
+    fun downloadPage(url: String, dest: File): Boolean = runCatching {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@runCatching false
+            val body = response.body ?: return@runCatching false
+            dest.parentFile?.mkdirs()
+            dest.outputStream().use { out -> body.byteStream().copyTo(out) }
+            dest.length() > 0
+        }
+    }.getOrDefault(false)
+
+    private fun parseMangaList(json: JSONObject): List<RemoteManga> {
+        val data = json.optJSONArray("data") ?: return emptyList()
+        val result = mutableListOf<RemoteManga>()
+        for (i in 0 until data.length()) {
+            val item = data.optJSONObject(i) ?: continue
+            result += parseManga(item)
+        }
+        return result
+    }
+
+    private fun parseManga(item: JSONObject): RemoteManga {
+        val attrs = item.optJSONObject("attributes") ?: JSONObject()
+        val id = item.optString("id")
+        var coverUrl = ""
+        val authors = mutableListOf<String>()
+        item.optJSONArray("relationships")?.let { relationships ->
+            for (i in 0 until relationships.length()) {
+                val rel = relationships.optJSONObject(i) ?: continue
+                when (rel.optString("type")) {
+                    "cover_art" -> {
+                        val file = rel.optJSONObject("attributes")?.optString("fileName").orEmpty()
+                        if (file.isNotBlank()) {
+                            coverUrl = "https://uploads.mangadex.org/covers/$id/$file.512.jpg"
+                        }
+                    }
+                    "author" -> {
+                        val name = rel.optJSONObject("attributes")?.optString("name").orEmpty()
+                        if (name.isNotBlank()) authors += name
+                    }
+                }
+            }
+        }
+        val tags = mutableListOf<String>()
+        attrs.optJSONArray("tags")?.let { array ->
+            for (i in 0 until array.length()) {
+                val tag = array.optJSONObject(i)?.optJSONObject("attributes")?.optJSONObject("name")
+                val name = localized(tag)
+                if (name.isNotBlank()) tags += name
+            }
+        }
+        return RemoteManga(
+            id = id,
+            title = localized(attrs.optJSONObject("title")).ifBlank { "Untitled" },
+            author = authors.distinct().joinToString(", "),
+            description = localized(attrs.optJSONObject("description")),
+            coverUrl = coverUrl,
+            tags = tags.distinct().take(10),
+            publicationStatus = attrs.optString("status"),
+            year = attrs.optString("year")
+        )
+    }
+
+    private fun localized(obj: JSONObject?): String {
+        if (obj == null) return ""
+        val en = obj.optString("en")
+        if (en.isNotBlank()) return en
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val value = obj.optString(keys.next())
+            if (value.isNotBlank()) return value
+        }
+        return ""
+    }
+
+    private fun requestJson(url: String): JSONObject {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json")
+            .build()
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IOException(
+                    if (body.contains("challenge", ignoreCase = true)) {
+                        "MangaDex is showing a browser check on this network. Try again in a bit."
+                    } else {
+                        "MangaDex returned ${response.code}. Try again in a bit."
+                    }
+                )
+            }
+            if (body.trimStart().startsWith("<")) {
+                throw IOException("MangaDex blocked this network with a browser check. Try again in a bit.")
+            }
+            return JSONObject(body)
+        }
+    }
+
+    companion object {
+        const val USER_AGENT = "Kizuna/1.0 (Android; +https://github.com/kurizzuuuu-code)"
+    }
+}
+
+fun RemoteManga.toManga(chapters: List<RemoteChapter>): Manga {
+    val now = System.currentTimeMillis()
+    return Manga(
+        id = "mdx-$id",
+        title = title,
+        author = author,
+        description = description,
+        cover = coverUrl,
+        source = "mangadex",
+        remoteId = id,
+        status = "plan",
+        publicationStatus = publicationStatus,
+        tags = tags,
+        chapters = chapters.map { chapter ->
+            Chapter(
+                id = "mdx-${chapter.id}",
+                title = chapter.title.ifBlank { "Chapter ${chapter.number}" },
+                number = chapter.number,
+                pageCountHint = chapter.pages,
+                remoteId = chapter.id,
+                addedAt = parseDate(chapter.publishedAt)
+            )
+        },
+        addedAt = now,
+        latestAt = chapters.maxOfOrNull { parseDate(it.publishedAt) } ?: now
+    )
+}
+
+fun parseDate(raw: String): Long = runCatching {
+    Instant.parse(raw).toEpochMilli()
+}.getOrDefault(System.currentTimeMillis())

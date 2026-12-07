@@ -1,0 +1,590 @@
+package com.kurizu.kizuna.data
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.documentfile.provider.DocumentFile
+import com.google.gson.GsonBuilder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.Locale
+import java.util.UUID
+import java.util.zip.ZipFile
+
+class KizunaRepository(private val context: Context) {
+
+    private val gson = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
+    private val stateFile = File(context.filesDir, "kizuna/library.json")
+    private val mutex = Mutex()
+    private val _state = MutableStateFlow(PersistedState())
+    val state: StateFlow<PersistedState> = _state.asStateFlow()
+
+    private val stateTemplate: JSONObject by lazy { JSONObject(gson.toJson(PersistedState())) }
+    private val mangaTemplate: JSONObject by lazy { JSONObject(gson.toJson(Manga())) }
+    private val chapterTemplate: JSONObject by lazy { JSONObject(gson.toJson(Chapter())) }
+
+    init {
+        bootstrap()
+    }
+
+    private fun bootstrap() {
+        val loaded = runCatching { loadState() }.getOrNull()
+        var next = loaded ?: PersistedState()
+        var changed = false
+        if (next.version < 2) {
+            if (next.categories.isEmpty() && next.library.isNotEmpty()) {
+                next = next.copy(categories = defaultCategories())
+            }
+            next = next.copy(version = 2)
+            changed = true
+        }
+        if (!next.seeded) {
+            next = next.copy(seeded = true)
+            changed = true
+        }
+        val demoIds = next.library
+            .filter { it.source == "demo" || it.id in DEMO_MANGA_IDS }
+            .map { it.id }
+            .toSet()
+        if (demoIds.isNotEmpty()) {
+            next = next.copy(
+                library = next.library.filterNot { it.id in demoIds },
+                history = next.history.filterNot { it.mangaId in demoIds }
+            )
+            changed = true
+        }
+        val migratedSettings = migrateSettings(next.settings)
+        if (migratedSettings != next.settings) {
+            next = next.copy(settings = migratedSettings)
+            changed = true
+        }
+        if (changed) persistNow(next)
+        _state.value = next
+    }
+
+    private fun migrateSettings(settings: Settings): Settings {
+        val migratedRepos = settings.repositoryUrls
+            .map { ExtensionManager.canonicalRepoUrl(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+        return if (migratedRepos == settings.repositoryUrls) settings else settings.copy(repositoryUrls = migratedRepos)
+    }
+
+    /**
+     * Gson skips constructors, so fields added after a user's first launch would
+     * otherwise be null/zero. Merge the stored JSON into a fresh template first,
+     * including every manga and chapter object.
+     */
+    private fun loadState(): PersistedState? {
+        if (!stateFile.exists()) return null
+        val stored = JSONObject(stateFile.readText())
+        mergeDefaults(stored, stateTemplate)
+        stored.optJSONArray("library")?.let { library ->
+            for (i in 0 until library.length()) {
+                val manga = library.optJSONObject(i) ?: continue
+                mergeDefaults(manga, mangaTemplate)
+                manga.optJSONArray("chapters")?.let { chapters ->
+                    for (j in 0 until chapters.length()) {
+                        chapters.optJSONObject(j)?.let { mergeDefaults(it, chapterTemplate) }
+                    }
+                }
+            }
+        }
+        return gson.fromJson(stored.toString(), PersistedState::class.java)
+    }
+
+    private fun mergeDefaults(target: JSONObject, defaults: JSONObject) {
+        val keys = defaults.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (!target.has(key) || target.isNull(key)) {
+                target.put(key, defaults.get(key))
+            } else {
+                val current = target.get(key)
+                val fallback = defaults.get(key)
+                if (current is JSONObject && fallback is JSONObject) {
+                    mergeDefaults(current, fallback)
+                }
+            }
+        }
+    }
+
+    private fun defaultCategories(): List<Category> = listOf(
+        Category(id = "cat-reading", name = "Reading", order = 0),
+        Category(id = "cat-favorites", name = "Favorites", order = 1)
+    )
+
+    private fun persistNow(value: PersistedState) {
+        runCatching {
+            stateFile.parentFile?.mkdirs()
+            val tmp = File(stateFile.parentFile, "library.json.tmp")
+            tmp.writeText(gson.toJson(value))
+            if (!tmp.renameTo(stateFile)) {
+                stateFile.writeText(gson.toJson(value))
+                tmp.delete()
+            }
+        }
+    }
+
+    private suspend fun persist(value: PersistedState) = withContext(Dispatchers.IO) {
+        persistNow(value)
+    }
+
+    private suspend fun update(block: (PersistedState) -> PersistedState) = mutex.withLock {
+        val next = block(_state.value)
+        _state.value = next
+        persist(next)
+    }
+
+    // ---------------------------------------------------------------- imports
+
+    suspend fun importCbz(uri: Uri): ImportResult = withContext(Dispatchers.IO) {
+        val name = queryDisplayName(uri) ?: "imported_manga.cbz"
+        val title = cleanTitle(name)
+        val manga = importCbzInternal(uri, title)
+        if (manga == null) {
+            ImportResult(failed = 1, message = "That file didn't contain any readable images.")
+        } else if (addManga(manga)) {
+            ImportResult(added = listOf(manga))
+        } else {
+            File(context.filesDir, "library/${manga.id}").deleteRecursively()
+            ImportResult(failed = 1, message = "That title is already in your library.")
+        }
+    }
+
+    suspend fun importTree(uri: Uri): ImportResult = withContext(Dispatchers.IO) {
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val root = DocumentFile.fromTreeUri(context, uri)
+            ?: return@withContext ImportResult(failed = 1, message = "I couldn't open that folder.")
+        val cbzFiles = mutableListOf<DocumentFile>()
+        val imageFolders = mutableListOf<Pair<String, List<DocumentFile>>>()
+
+        fun walk(dir: DocumentFile, depth: Int) {
+            if (depth > 5) return
+            val images = mutableListOf<DocumentFile>()
+            dir.listFiles().forEach { child ->
+                val name = child.name ?: return@forEach
+                if (name.startsWith(".")) return@forEach
+                when {
+                    child.isDirectory -> walk(child, depth + 1)
+                    name.lowercase(Locale.US).endsWith(".cbz") ||
+                        name.lowercase(Locale.US).endsWith(".zip") -> cbzFiles += child
+                    isImage(name) -> images += child
+                }
+            }
+            if (images.isNotEmpty()) {
+                imageFolders += (dir.name?.let { cleanTitle(it) } ?: "Imported manga") to images
+            }
+        }
+        walk(root, 0)
+
+        val added = mutableListOf<Manga>()
+        var failed = 0
+        cbzFiles.take(30).forEach { file ->
+            val manga = importCbzInternal(file.uri, cleanTitle(file.name ?: "Imported manga"))
+            if (manga != null) {
+                if (addManga(manga)) added += manga
+                else File(context.filesDir, "library/${manga.id}").deleteRecursively()
+            } else {
+                failed++
+            }
+        }
+        imageFolders.take(30).forEach { (name, files) ->
+            val manga = importImageFolder(name, files)
+            if (manga != null) {
+                if (addManga(manga)) added += manga
+                else File(context.filesDir, "library/${manga.id}").deleteRecursively()
+            } else {
+                failed++
+            }
+        }
+
+        if (added.isEmpty() && failed == 0) {
+            ImportResult(failed = 1, message = "No CBZ files or image folders found in there.")
+        } else {
+            ImportResult(added = added, failed = failed)
+        }
+    }
+
+    private fun importCbzInternal(uri: Uri, title: String): Manga? {
+        val temp = File(context.cacheDir, "kizuna_import_${System.currentTimeMillis()}.zip")
+        var pageDir: File? = null
+        return try {
+            val input = context.contentResolver.openInputStream(uri) ?: return null
+            input.use { source -> temp.outputStream().use { target -> source.copyTo(target) } }
+
+            val mangaId = UUID.randomUUID().toString()
+            val chapterId = UUID.randomUUID().toString()
+            val dir = File(context.filesDir, "library/$mangaId/$chapterId").apply { mkdirs() }
+            pageDir = dir
+            val pages = mutableListOf<String>()
+
+            ZipFile(temp).use { zip ->
+                val entries = java.util.Collections.list(zip.entries())
+                    .filter { !it.isDirectory }
+                    .filter { !it.name.startsWith("__MACOSX") && !it.name.substringAfterLast('/').startsWith(".") }
+                    .filter { isImage(it.name) }
+                    .sortedBy { naturalKey(it.name) }
+                    .take(600)
+
+                entries.forEachIndexed { index, entry ->
+                    val ext = extensionOf(entry.name) ?: "jpg"
+                    val dest = File(dir, "page_%04d.%s".format(Locale.US, index + 1, ext))
+                    runCatching {
+                        zip.getInputStream(entry).use { source -> dest.outputStream().use { source.copyTo(it) } }
+                    }.onSuccess {
+                        if (dest.length() > 0) pages += dest.absolutePath
+                    }
+                }
+            }
+
+            if (pages.isEmpty()) {
+                dir.deleteRecursively()
+                return null
+            }
+            val now = System.currentTimeMillis()
+            Manga(
+                id = mangaId,
+                title = title,
+                source = "local",
+                status = "reading",
+                cover = pages.first(),
+                chapters = listOf(
+                    Chapter(
+                        id = chapterId,
+                        title = "Chapter 1",
+                        number = "1",
+                        pages = pages,
+                        addedAt = now
+                    )
+                ),
+                addedAt = now,
+                latestAt = now
+            )
+        } catch (_: Exception) {
+            pageDir?.deleteRecursively()
+            null
+        } finally {
+            temp.delete()
+        }
+    }
+
+    private fun importImageFolder(name: String, files: List<DocumentFile>): Manga? {
+        val sorted = files.sortedBy { naturalKey(it.name ?: "") }.take(600)
+        if (sorted.isEmpty()) return null
+        val mangaId = UUID.randomUUID().toString()
+        val chapterId = UUID.randomUUID().toString()
+        val pageDir = File(context.filesDir, "library/$mangaId/$chapterId").apply { mkdirs() }
+        val pages = mutableListOf<String>()
+        sorted.forEachIndexed { index, file ->
+            val ext = extensionOf(file.name ?: "") ?: "jpg"
+            val dest = File(pageDir, "page_%04d.%s".format(Locale.US, index + 1, ext))
+            if (copyToFile(file.uri, dest)) pages += dest.absolutePath
+        }
+        if (pages.isEmpty()) {
+            pageDir.deleteRecursively()
+            return null
+        }
+        val now = System.currentTimeMillis()
+        return Manga(
+            id = mangaId,
+            title = name.ifBlank { "Imported manga" },
+            source = "local",
+            status = "reading",
+            cover = pages.first(),
+            chapters = listOf(
+                Chapter(
+                    id = chapterId,
+                    title = "Chapter 1",
+                    number = "1",
+                    pages = pages,
+                    addedAt = now
+                )
+            ),
+            addedAt = now,
+            latestAt = now
+        )
+    }
+
+    private fun copyToFile(uri: Uri, dest: File): Boolean = runCatching {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            dest.outputStream().use { output -> input.copyTo(output) }
+        } != null && dest.length() > 0
+    }.getOrDefault(false)
+
+    // ---------------------------------------------------------------- library
+
+    suspend fun addManga(manga: Manga): Boolean = mutex.withLock {
+        val current = _state.value
+        val exists = current.library.any {
+            it.id == manga.id ||
+                (manga.remoteId != null && it.source == manga.source && it.remoteId == manga.remoteId)
+        }
+        if (exists) return@withLock false
+        val next = current.copy(library = current.library + manga)
+        _state.value = next
+        persist(next)
+        true
+    }
+
+    suspend fun replaceManga(manga: Manga) = update { current ->
+        current.copy(library = current.library.map { if (it.id == manga.id) manga else it })
+    }
+
+    suspend fun deleteManga(mangaId: String) {
+        deleteMangas(setOf(mangaId))
+    }
+
+    suspend fun deleteMangas(mangaIds: Set<String>) {
+        if (mangaIds.isEmpty()) return
+        update { current ->
+            current.copy(
+                library = current.library.filterNot { it.id in mangaIds },
+                history = current.history.filterNot { it.mangaId in mangaIds }
+            )
+        }
+        withContext(Dispatchers.IO) {
+            mangaIds.forEach { id ->
+                File(context.filesDir, "library/$id").deleteRecursively()
+            }
+        }
+    }
+
+    suspend fun deleteAllImports(): Int {
+        val current = _state.value
+        val imports = current.library.filter { it.source == "local" }
+        if (imports.isEmpty()) return 0
+        val ids = imports.map { it.id }.toSet()
+        withContext(Dispatchers.IO) {
+            imports.forEach { File(context.filesDir, "library/${it.id}").deleteRecursively() }
+        }
+        update { state ->
+            state.copy(
+                library = state.library.filterNot { it.id in ids },
+                history = state.history.filterNot { it.mangaId in ids }
+            )
+        }
+        return imports.size
+    }
+
+    suspend fun setStatus(mangaId: String, status: String) = update { current ->
+        current.copy(library = current.library.map { if (it.id == mangaId) it.copy(status = status) else it })
+    }
+
+    suspend fun setChapterOrder(mangaId: String, order: String) = update { current ->
+        current.copy(library = current.library.map { if (it.id == mangaId) it.copy(chapterOrder = order) else it })
+    }
+
+    // -------------------------------------------------------------- categories
+
+    suspend fun addCategory(name: String): Category? {
+        val trimmed = name.trim().take(60)
+        if (trimmed.isBlank()) return null
+        val category = Category(
+            id = "cat-${UUID.randomUUID().toString().take(8)}",
+            name = trimmed,
+            order = _state.value.categories.size
+        )
+        update { it.copy(categories = it.categories + category) }
+        return category
+    }
+
+    suspend fun renameCategory(categoryId: String, name: String) {
+        val trimmed = name.trim().take(60)
+        if (trimmed.isBlank()) return
+        update { current ->
+            current.copy(categories = current.categories.map {
+                if (it.id == categoryId) it.copy(name = trimmed) else it
+            })
+        }
+    }
+
+    suspend fun deleteCategory(categoryId: String) {
+        update { current ->
+            current.copy(
+                categories = current.categories.filterNot { it.id == categoryId },
+                library = current.library.map {
+                    if (categoryId in it.categoryIds) {
+                        it.copy(categoryIds = it.categoryIds.filterNot { id -> id == categoryId })
+                    } else {
+                        it
+                    }
+                }
+            )
+        }
+    }
+
+    suspend fun setMangaCategory(mangaId: String, categoryId: String, selected: Boolean) = update { current ->
+        current.copy(library = current.library.map { manga ->
+            if (manga.id != mangaId) manga else {
+                val ids = if (selected) {
+                    (manga.categoryIds + categoryId).distinct()
+                } else {
+                    manga.categoryIds.filterNot { it == categoryId }
+                }
+                manga.copy(categoryIds = ids)
+            }
+        })
+    }
+
+    // -------------------------------------------------------- backup & restore
+
+    fun exportJson(): String = gson.toJson(_state.value)
+
+    suspend fun importJson(text: String): Int = withContext(Dispatchers.IO) {
+        val stored = JSONObject(text)
+        mergeDefaults(stored, stateTemplate)
+        stored.optJSONArray("library")?.let { library ->
+            for (i in 0 until library.length()) {
+                val manga = library.optJSONObject(i) ?: continue
+                mergeDefaults(manga, mangaTemplate)
+                manga.optJSONArray("chapters")?.let { chapters ->
+                    for (j in 0 until chapters.length()) {
+                        chapters.optJSONObject(j)?.let { mergeDefaults(it, chapterTemplate) }
+                    }
+                }
+            }
+        }
+        val imported = gson.fromJson(stored.toString(), PersistedState::class.java)
+        val count = imported.library.size
+        mutex.withLock {
+            val next = imported.copy(
+                settings = migrateSettings(imported.settings),
+                seeded = true,
+                version = 2,
+                lastBackupAt = System.currentTimeMillis()
+            )
+            _state.value = next
+            persistNow(next)
+        }
+        count
+    }
+
+    suspend fun markBackupDone() = update { it.copy(lastBackupAt = System.currentTimeMillis()) }
+
+    suspend fun markLibraryUpdated() = update { it.copy(lastLibraryUpdateAt = System.currentTimeMillis()) }
+
+    suspend fun clearCache(): Long = withContext(Dispatchers.IO) {
+        val dirs = listOf(
+            File(context.cacheDir, "extensions"),
+            File(context.cacheDir, "kizuna-pages"),
+            File(context.filesDir, "library/.cache")
+        )
+        var freed = 0L
+        dirs.forEach { dir ->
+            if (dir.exists()) {
+                freed += dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                dir.deleteRecursively()
+            }
+        }
+        freed
+    }
+
+    suspend fun markRead(mangaId: String, chapterId: String, read: Boolean) = update { current ->
+        current.copy(library = current.library.map { manga ->
+            if (manga.id != mangaId) manga else manga.copy(
+                chapters = manga.chapters.map { chapter ->
+                    if (chapter.id != chapterId) chapter else chapter.copy(
+                        read = read,
+                        lastPage = if (read) chapter.lastPage else 0,
+                        lastReadAt = if (read) chapter.lastReadAt else 0L
+                    )
+                }
+            )
+        })
+    }
+
+    suspend fun markAllRead(mangaId: String) = update { current ->
+        current.copy(library = current.library.map { manga ->
+            if (manga.id != mangaId) manga else manga.copy(
+                chapters = manga.chapters.map { it.copy(read = true) }
+            )
+        })
+    }
+
+    suspend fun saveProgress(mangaId: String, chapterId: String, page: Int, recordHistory: Boolean = true) = update { current ->
+        val now = System.currentTimeMillis()
+        val library = current.library.map { manga ->
+            if (manga.id != mangaId) manga else {
+                val chapters = manga.chapters.map { chapter ->
+                    if (chapter.id != chapterId) chapter else {
+                        val safePage = page.coerceIn(0, (chapter.pageCount - 1).coerceAtLeast(0))
+                        chapter.copy(
+                            lastPage = safePage,
+                            lastReadAt = now,
+                            read = chapter.read || (chapter.pageCount > 0 && safePage >= chapter.pageCount - 1)
+                        )
+                    }
+                }
+                manga.copy(chapters = chapters, lastReadAt = now)
+            }
+        }
+        val history = if (recordHistory) {
+            (listOf(HistoryEntry(mangaId, chapterId, now)) +
+                current.history.filterNot { it.mangaId == mangaId }).take(120)
+        } else {
+            current.history
+        }
+        current.copy(library = library, history = history)
+    }
+
+    suspend fun clearHistory() = update { it.copy(history = emptyList()) }
+
+    suspend fun setSettings(settings: Settings) = update { it.copy(settings = settings) }
+
+    suspend fun storageBytes(): Long = withContext(Dispatchers.IO) {
+        val root = File(context.filesDir, "library")
+        if (!root.exists()) 0L else root.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    // ----------------------------------------------------------------- utils
+
+    private fun queryDisplayName(uri: Uri): String? {
+        var name: String? = null
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) name = cursor.getString(0)
+            }
+        }
+        return name
+    }
+
+    private fun cleanTitle(raw: String): String {
+        val base = raw.substringBeforeLast('.').ifBlank { raw }
+        return base.replace('_', ' ')
+            .replace('.', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .ifBlank { "Imported manga" }
+            .take(90)
+    }
+
+    private fun isImage(name: String): Boolean = extensionOf(name) != null
+
+    private fun extensionOf(name: String): String? {
+        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+        return when (ext) {
+            "jpg", "jpeg" -> "jpg"
+            "png", "webp", "gif", "bmp", "avif" -> ext
+            else -> null
+        }
+    }
+
+    private fun naturalKey(name: String): String =
+        name.lowercase(Locale.US).replace(Regex("\\d+")) { it.value.padStart(8, '0') }
+
+    companion object {
+        private val DEMO_MANGA_IDS = setOf("demo-wisteria", "demo-lab", "demo-sketchbook")
+    }
+}

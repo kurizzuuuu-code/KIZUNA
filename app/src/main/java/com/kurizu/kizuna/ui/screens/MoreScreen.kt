@@ -1,0 +1,994 @@
+package com.kurizu.kizuna.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.kurizu.kizuna.KizunaViewModel
+import com.kurizu.kizuna.data.Category
+import com.kurizu.kizuna.data.PersistedState
+import com.kurizu.kizuna.ui.components.CoverArt
+import com.kurizu.kizuna.ui.components.IconButtonPixel
+import com.kurizu.kizuna.ui.components.KizunaChip
+import com.kurizu.kizuna.ui.components.PixelButton
+import com.kurizu.kizuna.ui.components.PixelProgress
+import com.kurizu.kizuna.ui.components.PixelTextField
+import com.kurizu.kizuna.ui.components.ScreenHeader
+import com.kurizu.kizuna.ui.components.Sticker
+import com.kurizu.kizuna.ui.components.WindowCard
+import com.kurizu.kizuna.ui.components.relativeTime
+import com.kurizu.kizuna.ui.theme.ChangoFamily
+import com.kurizu.kizuna.ui.theme.Cyan
+import com.kurizu.kizuna.ui.theme.GaeguFamily
+import com.kurizu.kizuna.ui.theme.Ink
+import com.kurizu.kizuna.ui.theme.InkSoft
+import com.kurizu.kizuna.ui.theme.Lilac
+import com.kurizu.kizuna.ui.theme.Lime
+import com.kurizu.kizuna.ui.theme.LocalAccent
+import com.kurizu.kizuna.ui.theme.Mist
+import com.kurizu.kizuna.ui.theme.Orchid
+import com.kurizu.kizuna.ui.theme.Paper
+import com.kurizu.kizuna.ui.theme.Pink
+import com.kurizu.kizuna.ui.theme.PinkHot
+import com.kurizu.kizuna.ui.theme.QuicksandFamily
+import com.kurizu.kizuna.ui.theme.SilkscreenFamily
+import com.kurizu.kizuna.ui.theme.Yellow
+
+@Composable
+fun MoreScreen(
+    state: PersistedState,
+    storage: Long,
+    onBackup: () -> Unit,
+    onRestore: () -> Unit,
+    onOpenExtensions: () -> Unit,
+    vm: KizunaViewModel
+) {
+    val settings = state.settings
+    val installedExts by vm.installedExtensions.collectAsStateWithLifecycle()
+    val availableExts by vm.availableExtensions.collectAsStateWithLifecycle()
+    var confirmDeleteImports by remember { mutableStateOf(false) }
+    var confirmRestore by remember { mutableStateOf(false) }
+    var renameCategory by remember { mutableStateOf<Category?>(null) }
+    var newCategory by remember { mutableStateOf("") }
+
+    val localCount = remember(state.library) { state.library.count { it.source == "local" } }
+    val offlineChapters = remember(state.library) {
+        state.library.sumOf { manga -> manga.chapters.count { it.pages.isNotEmpty() } }
+    }
+    val updateCount = remember(availableExts, installedExts) {
+        availableExts.count { ext ->
+            val installed = installedExts.firstOrNull { it.packageName == ext.packageName }
+            installed != null && ext.versionCode > installed.versionCode
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            ScreenHeader(title = "settings", subtitle = "everything, mihon-style")
+        }
+
+        item {
+            WindowCard(
+                title = "about-me.txt",
+                badge = "hi",
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Mist)
+                            .border(3.dp, Ink, RoundedCornerShape(16.dp))
+                    ) {
+                        CoverArt(
+                            "asset:demo/about/avatar.png",
+                            Modifier.fillMaxSize(),
+                            "kurizu",
+                            ContentScale.Crop
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("kurizu", fontFamily = ChangoFamily, fontSize = 24.sp, color = Ink)
+                        Text(
+                            "artist · developer · night owl",
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.sp,
+                            color = InkSoft
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Sticker("♡ pixel hearts forever", rotate = -2f)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Kizuna keeps the purple pixel windows and adds Mihon's controls: sources, extensions, categories, a real reader, downloads and backups.",
+                    fontFamily = QuicksandFamily,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = InkSoft
+                )
+            }
+        }
+
+        // ------------------------------------------------------------- general
+        item {
+            WindowCard(
+                title = "general.cfg",
+                badge = "general",
+                titleIcon = Icons.Default.Tune,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                SettingLabel("start screen")
+                ChipRow(
+                    options = listOf(
+                        "library" to "shelf",
+                        "updates" to "updates",
+                        "history" to "history",
+                        "browse" to "browse",
+                        "more" to "settings"
+                    ),
+                    selected = settings.startScreen,
+                    onSelect = { value -> vm.updateSettings { it.copy(startScreen = value) } }
+                )
+                Spacer(Modifier.height(14.dp))
+                SettingLabel("accent color")
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(
+                        "pink" to Pink,
+                        "lime" to Lime,
+                        "cyan" to Cyan,
+                        "yellow" to Yellow,
+                        "orchid" to Orchid
+                    ).forEach { (name, color) ->
+                        AccentDot(name = name, color = color, selected = settings.accent == name) {
+                            vm.updateSettings { it.copy(accent = name) }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                SettingToggle(
+                    title = "reduce motion",
+                    subtitle = "stops the twinkling pixel background",
+                    checked = settings.reduceMotion
+                ) { vm.updateSettings { it.copy(reduceMotion = !it.reduceMotion) } }
+                SettingToggle(
+                    title = "confirm before exiting",
+                    subtitle = "asks before closing Kizuna from the shelf",
+                    checked = settings.confirmExit
+                ) { vm.updateSettings { it.copy(confirmExit = !it.confirmExit) } }
+            }
+        }
+
+        // ------------------------------------------------------------- library
+        item {
+            WindowCard(
+                title = "library.cfg",
+                badge = "${state.library.size} titles",
+                titleIcon = Icons.Default.MenuBook,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                SettingLabel("layout")
+                ChipRow(
+                    options = listOf("grid" to "grid", "compact" to "compact", "list" to "list"),
+                    selected = settings.libraryLayout,
+                    onSelect = { value -> vm.updateSettings { it.copy(libraryLayout = value) } }
+                )
+                Spacer(Modifier.height(14.dp))
+                SettingLabel("sort by")
+                ChipRow(
+                    options = listOf(
+                        "lastRead" to "last read",
+                        "added" to "date added",
+                        "title" to "title",
+                        "unread" to "unread"
+                    ),
+                    selected = settings.librarySort,
+                    onSelect = { value -> vm.updateSettings { it.copy(librarySort = value) } }
+                )
+                Spacer(Modifier.height(8.dp))
+                SettingToggle(
+                    title = "ascending order",
+                    subtitle = "flip the sort direction",
+                    checked = settings.librarySortAscending
+                ) { vm.updateSettings { it.copy(librarySortAscending = !it.librarySortAscending) } }
+                Spacer(Modifier.height(8.dp))
+                SettingToggle(
+                    title = "unread badges",
+                    subtitle = "show the chapter count on covers",
+                    checked = settings.showLibraryBadges
+                ) { vm.updateSettings { it.copy(showLibraryBadges = !it.showLibraryBadges) } }
+                SettingToggle(
+                    title = "continue reading card",
+                    subtitle = "resume the last title at the top of the shelf",
+                    checked = settings.showContinueReading
+                ) { vm.updateSettings { it.copy(showContinueReading = !it.showContinueReading) } }
+                SettingToggle(
+                    title = "titles on covers",
+                    subtitle = "hide text if you prefer clean art",
+                    checked = settings.showTitlesInGrid
+                ) { vm.updateSettings { it.copy(showTitlesInGrid = !it.showTitlesInGrid) } }
+                Spacer(Modifier.height(14.dp))
+                SettingToggle(
+                    title = "automatic library updates",
+                    subtitle = "check sources for new chapters in the background",
+                    checked = settings.autoUpdateLibrary
+                ) { vm.updateSettings { it.copy(autoUpdateLibrary = !it.autoUpdateLibrary) } }
+                Spacer(Modifier.height(8.dp))
+                SettingLabel("update interval")
+                ChipRow(
+                    options = listOf(
+                        "manual" to "manual",
+                        "6h" to "6 hours",
+                        "12h" to "12 hours",
+                        "24h" to "daily"
+                    ),
+                    selected = settings.updateInterval,
+                    onSelect = { value -> vm.updateSettings { it.copy(updateInterval = value) } }
+                )
+                Spacer(Modifier.height(8.dp))
+                SettingToggle(
+                    title = "only update unread titles",
+                    subtitle = "skip series you have finished",
+                    checked = settings.updateOnlyUnread
+                ) { vm.updateSettings { it.copy(updateOnlyUnread = !it.updateOnlyUnread) } }
+            }
+        }
+
+        // ---------------------------------------------------------- categories
+        item {
+            WindowCard(
+                title = "categories.cfg",
+                badge = "${state.categories.size}",
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (state.categories.isEmpty()) {
+                    Text(
+                        "No categories yet. Make shelves like “favourites”, “ongoing” or “comfort reads”.",
+                        fontFamily = QuicksandFamily,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        color = InkSoft
+                    )
+                }
+                state.categories.forEach { category ->
+                    val count = state.library.count { category.id in it.categoryIds }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .clickable { renameCategory = category }
+                        ) {
+                            Text(
+                                category.name,
+                                fontFamily = QuicksandFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                color = Ink
+                            )
+                            Text(
+                                "$count title${if (count == 1) "" else "s"} · tap to rename",
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 7.sp,
+                                color = InkSoft
+                            )
+                        }
+                        IconButtonPixel(
+                            icon = Icons.Default.Delete,
+                            contentDescription = "Delete category",
+                            accent = PinkHot,
+                            size = 28.dp,
+                            onClick = { vm.deleteCategory(category.id) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    PixelTextField(
+                        value = newCategory,
+                        onValueChange = { newCategory = it },
+                        placeholder = "new category name...",
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    PixelButton("add") {
+                        if (newCategory.isNotBlank()) {
+                            vm.addCategory(newCategory)
+                            newCategory = ""
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Assign categories from a title's ⋮ menu on its detail page.",
+                    fontFamily = GaeguFamily,
+                    fontSize = 15.sp,
+                    color = InkSoft
+                )
+            }
+        }
+
+        // -------------------------------------------------------------- reader
+        item {
+            WindowCard(
+                title = "reader.cfg",
+                badge = settings.readerMode,
+                titleIcon = Icons.Default.MenuBook,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                SettingLabel("reading mode")
+                ChipRow(
+                    options = listOf("paged" to "paged", "vertical" to "vertical"),
+                    selected = settings.readerMode,
+                    onSelect = { value -> vm.updateSettings { it.copy(readerMode = value) } }
+                )
+                Spacer(Modifier.height(14.dp))
+                SettingLabel("direction")
+                ChipRow(
+                    options = listOf("ltr" to "left to right", "rtl" to "right to left"),
+                    selected = settings.readingDirection,
+                    onSelect = { value -> vm.updateSettings { it.copy(readingDirection = value) } }
+                )
+                Spacer(Modifier.height(14.dp))
+                SettingLabel("background")
+                ChipRow(
+                    options = listOf("black" to "black", "gray" to "gray", "white" to "white"),
+                    selected = settings.readerBackground,
+                    onSelect = { value -> vm.updateSettings { it.copy(readerBackground = value) } }
+                )
+                Spacer(Modifier.height(14.dp))
+                SettingLabel("color filter")
+                ChipRow(
+                    options = listOf(
+                        "none" to "none",
+                        "grayscale" to "grayscale",
+                        "sepia" to "sepia",
+                        "invert" to "invert"
+                    ),
+                    selected = settings.readerColorFilter,
+                    onSelect = { value -> vm.updateSettings { it.copy(readerColorFilter = value) } }
+                )
+                Spacer(Modifier.height(14.dp))
+                SettingLabel("page gap · ${settings.readerPageGap}dp")
+                Slider(
+                    value = settings.readerPageGap.toFloat(),
+                    onValueChange = { value -> vm.updateSettings { it.copy(readerPageGap = value.toInt()) } },
+                    valueRange = 0f..24f,
+                    steps = 11,
+                    colors = SliderDefaults.colors(
+                        thumbColor = LocalAccent.current,
+                        activeTrackColor = LocalAccent.current,
+                        inactiveTrackColor = Lilac
+                    )
+                )
+                SettingLabel("brightness · ${(settings.readerBrightness * 100).toInt()}%")
+                Slider(
+                    value = settings.readerBrightness,
+                    onValueChange = { value -> vm.updateSettings { it.copy(readerBrightness = value) } },
+                    valueRange = 0.3f..1f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = LocalAccent.current,
+                        activeTrackColor = LocalAccent.current,
+                        inactiveTrackColor = Lilac
+                    )
+                )
+                SettingToggle(
+                    title = "keep screen on",
+                    subtitle = "no dimming while you read",
+                    checked = settings.keepScreenOn
+                ) { vm.updateSettings { it.copy(keepScreenOn = !it.keepScreenOn) } }
+                SettingToggle(
+                    title = "show page number",
+                    subtitle = "page count + slider in the reader",
+                    checked = settings.showPageNumber
+                ) { vm.updateSettings { it.copy(showPageNumber = !it.showPageNumber) } }
+                SettingToggle(
+                    title = "fullscreen",
+                    subtitle = "hide status and navigation bars",
+                    checked = settings.readerFullscreen
+                ) { vm.updateSettings { it.copy(readerFullscreen = !it.readerFullscreen) } }
+                SettingToggle(
+                    title = "tap zones",
+                    subtitle = "tap left/right to turn pages",
+                    checked = settings.readerTapZones
+                ) { vm.updateSettings { it.copy(readerTapZones = !it.readerTapZones) } }
+                SettingToggle(
+                    title = "double tap zoom",
+                    subtitle = "zoom into a page, double tap to reset",
+                    checked = settings.readerDoubleTapZoom
+                ) { vm.updateSettings { it.copy(readerDoubleTapZoom = !it.readerDoubleTapZoom) } }
+                SettingToggle(
+                    title = "volume keys turn pages",
+                    subtitle = "handy for one-handed reading",
+                    checked = settings.readerVolumeKeys
+                ) { vm.updateSettings { it.copy(readerVolumeKeys = !it.readerVolumeKeys) } }
+                SettingToggle(
+                    title = "crop borders",
+                    subtitle = "fill the screen with the page image",
+                    checked = settings.readerCropBorders
+                ) { vm.updateSettings { it.copy(readerCropBorders = !it.readerCropBorders) } }
+                Spacer(Modifier.height(8.dp))
+                SettingLabel("preload pages")
+                ChipRow(
+                    options = listOf("1" to "1", "3" to "3", "5" to "5"),
+                    selected = settings.readerPreload.toString(),
+                    onSelect = { value ->
+                        vm.updateSettings { it.copy(readerPreload = value.toIntOrNull() ?: 3) }
+                    }
+                )
+                Spacer(Modifier.height(8.dp))
+                SettingToggle(
+                    title = "auto-open next chapter",
+                    subtitle = "starts the next chapter after a short countdown",
+                    checked = settings.readerAutoNextChapter
+                ) { vm.updateSettings { it.copy(readerAutoNextChapter = !it.readerAutoNextChapter) } }
+            }
+        }
+
+        // ----------------------------------------------------------- downloads
+        item {
+            WindowCard(
+                title = "downloads.cfg",
+                badge = "$offlineChapters saved",
+                titleIcon = Icons.Default.Download,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                SettingToggle(
+                    title = "download only on wifi",
+                    subtitle = "protect mobile data",
+                    checked = settings.downloadOnlyOnWifi
+                ) { vm.updateSettings { it.copy(downloadOnlyOnWifi = !it.downloadOnlyOnWifi) } }
+                SettingToggle(
+                    title = "auto-download new chapters",
+                    subtitle = "save new chapters after a library update",
+                    checked = settings.autoDownloadNewChapters
+                ) { vm.updateSettings { it.copy(autoDownloadNewChapters = !it.autoDownloadNewChapters) } }
+                SettingToggle(
+                    title = "remove after reading",
+                    subtitle = "delete downloaded pages when a chapter is finished",
+                    checked = settings.removeAfterRead
+                ) { vm.updateSettings { it.copy(removeAfterRead = !it.removeAfterRead) } }
+                Spacer(Modifier.height(10.dp))
+                SettingLabel("parallel downloads")
+                ChipRow(
+                    options = listOf("1" to "1", "2" to "2", "3" to "3", "4" to "4"),
+                    selected = settings.concurrentDownloads.toString(),
+                    onSelect = { value ->
+                        vm.updateSettings { it.copy(concurrentDownloads = value.toIntOrNull() ?: 3) }
+                    }
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "Downloads live in app storage under library/<title>/offline. Use the download icon on a chapter to save it.",
+                    fontFamily = QuicksandFamily,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = InkSoft
+                )
+            }
+        }
+
+        // ------------------------------------------------------------ tracking
+        item {
+            WindowCard(
+                title = "tracking.cfg",
+                badge = if (settings.trackingAuto) "auto" else "manual",
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    "Link Kizuna to the usual services. Login is handled by each service; toggles here mark the ones you use.",
+                    fontFamily = QuicksandFamily,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = InkSoft
+                )
+                Spacer(Modifier.height(10.dp))
+                SettingToggle(
+                    title = "MyAnimeList",
+                    subtitle = "sync status and scores",
+                    checked = settings.trackMal
+                ) { vm.updateSettings { it.copy(trackMal = !it.trackMal) } }
+                SettingToggle(
+                    title = "AniList",
+                    subtitle = "sync progress automatically",
+                    checked = settings.trackAniList
+                ) { vm.updateSettings { it.copy(trackAniList = !it.trackAniList) } }
+                SettingToggle(
+                    title = "Kitsu",
+                    subtitle = "keep your Kitsu library current",
+                    checked = settings.trackKitsu
+                ) { vm.updateSettings { it.copy(trackKitsu = !it.trackKitsu) } }
+                SettingToggle(
+                    title = "MangaUpdates",
+                    subtitle = "update reading lists",
+                    checked = settings.trackMangaUpdates
+                ) { vm.updateSettings { it.copy(trackMangaUpdates = !it.trackMangaUpdates) } }
+                Spacer(Modifier.height(8.dp))
+                SettingToggle(
+                    title = "automatic tracking",
+                    subtitle = "push progress when a chapter is finished",
+                    checked = settings.trackingAuto
+                ) { vm.updateSettings { it.copy(trackingAuto = !it.trackingAuto) } }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Service logins arrive with the next sync build. Statuses still live locally.",
+                    fontFamily = GaeguFamily,
+                    fontSize = 15.sp,
+                    color = InkSoft
+                )
+            }
+        }
+
+        // ---------------------------------------------------------- extensions
+        item {
+            WindowCard(
+                title = "extensions.sys",
+                badge = "${installedExts.size} installed",
+                titleIcon = Icons.Default.Extension,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "${settings.repositoryUrls.size}",
+                        fontFamily = ChangoFamily,
+                        fontSize = 30.sp,
+                        color = Ink
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "repositories · ${availableExts.size} extensions available · $updateCount update${if (updateCount == 1) "" else "s"}",
+                        fontFamily = QuicksandFamily,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = InkSoft,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PixelButton(
+                        text = "manage extensions",
+                        icon = Icons.Default.Extension,
+                        modifier = Modifier.weight(1f),
+                        onClick = onOpenExtensions
+                    )
+                    PixelButton(
+                        text = "refresh",
+                        icon = Icons.Default.Refresh,
+                        accent = Mist,
+                        onClick = { vm.fetchAvailableExtensions() }
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Add, remove and browse repositories from Browse → Extensions.",
+                    fontFamily = GaeguFamily,
+                    fontSize = 15.sp,
+                    color = InkSoft
+                )
+            }
+        }
+
+        // ------------------------------------------------------------ advanced
+        item {
+            WindowCard(
+                title = "advanced.cfg",
+                badge = "danger zone",
+                titleIcon = Icons.Default.Storage,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                SettingToggle(
+                    title = "incognito mode",
+                    subtitle = "read without writing history or progress",
+                    checked = settings.incognito
+                ) { vm.updateSettings { it.copy(incognito = !it.incognito) } }
+                SettingToggle(
+                    title = "show NSFW results",
+                    subtitle = "MangaDex adult content ratings",
+                    checked = settings.showNsfw
+                ) { vm.updateSettings { it.copy(showNsfw = !it.showNsfw) } }
+                SettingToggle(
+                    title = "show NSFW extensions",
+                    subtitle = "adult sources in the extension list",
+                    checked = settings.showNsfwSources
+                ) { vm.updateSettings { it.copy(showNsfwSources = !it.showNsfwSources) } }
+                SettingToggle(
+                    title = "extension update checks",
+                    subtitle = "flag newer extension versions",
+                    checked = settings.extensionUpdates
+                ) { vm.updateSettings { it.copy(extensionUpdates = !it.extensionUpdates) } }
+                Spacer(Modifier.height(14.dp))
+                SettingLabel("backup & restore")
+                Text(
+                    if (state.lastBackupAt > 0L) "Last backup ${relativeTime(state.lastBackupAt)}"
+                    else "No backup yet. A JSON backup includes your shelf, categories, history and settings.",
+                    fontFamily = QuicksandFamily,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = InkSoft
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PixelButton(
+                        text = "backup",
+                        icon = Icons.Default.Backup,
+                        modifier = Modifier.weight(1f),
+                        onClick = onBackup
+                    )
+                    PixelButton(
+                        text = "restore",
+                        icon = Icons.Default.Restore,
+                        accent = Mist,
+                        modifier = Modifier.weight(1f),
+                        onClick = { confirmRestore = true }
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                SettingLabel("storage")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(vm.formatBytes(storage), fontFamily = ChangoFamily, fontSize = 26.sp, color = Ink)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "$localCount local import${if (localCount == 1) "" else "s"} · $offlineChapters chapter${if (offlineChapters == 1) "" else "s"} offline",
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 8.sp,
+                        lineHeight = 12.sp,
+                        color = InkSoft,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PixelButton(
+                        text = "clear cache",
+                        icon = Icons.Default.Delete,
+                        accent = Mist,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.clearCache() }
+                    )
+                    PixelButton(
+                        text = "delete imports",
+                        icon = Icons.Default.Delete,
+                        accent = PinkHot,
+                        modifier = Modifier.weight(1f),
+                        onClick = { confirmDeleteImports = true }
+                    )
+                }
+            }
+        }
+
+        // --------------------------------------------------------------- about
+        item {
+            WindowCard(
+                title = "kizuna.exe",
+                badge = "v1.0.0",
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .size(80.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Mist)
+                            .border(3.dp, Ink, RoundedCornerShape(18.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CoverArt(
+                            "asset:demo/about/mascot.png",
+                            Modifier.fillMaxSize().padding(4.dp),
+                            "Kizuna mascot",
+                            ContentScale.Fit
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("kizuna", fontFamily = ChangoFamily, fontSize = 28.sp, color = Ink)
+                        Text(
+                            "Japanese for bond — the thread between people and the stories they love.",
+                            fontFamily = QuicksandFamily,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = InkSoft
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                PixelProgress(1f, height = 8.dp, accent = LocalAccent.current)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "version · 1.0.0 (Mihon-style)\nfonts · chango / quicksand / silkscreen / gaegu\nsources · local cbz + folders + mangadex + extensions\nextensions · tachiyomix 1.6 compatible",
+                    fontFamily = SilkscreenFamily,
+                    fontSize = 7.sp,
+                    lineHeight = 13.sp,
+                    color = InkSoft
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PixelButton(
+                        text = "clear history",
+                        icon = Icons.Default.Delete,
+                        onClick = { vm.clearHistory() }
+                    )
+                }
+            }
+        }
+
+        item {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Sticker("♡ thank you for reading", rotate = -2f, accent = Pink)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "kizuna 1.0.0 · built for kurizu",
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 7.sp,
+                        color = Lilac,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+    }
+
+    renameCategory?.let { category ->
+        AlertDialog(
+            onDismissRequest = { renameCategory = null },
+            containerColor = Paper,
+            titleContentColor = Ink,
+            textContentColor = InkSoft,
+            title = { Text("rename category", fontFamily = ChangoFamily, fontSize = 22.sp, color = Ink) },
+            text = {
+                var value by remember(category.id) { mutableStateOf(category.name) }
+                PixelTextField(
+                    value = value,
+                    onValueChange = { value = it },
+                    placeholder = "category name"
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PixelButton("save") {
+                        vm.renameCategory(category.id, value)
+                        renameCategory = null
+                    }
+                    PixelButton("cancel", accent = Mist) { renameCategory = null }
+                }
+            },
+            confirmButton = {}
+        )
+    }
+
+    if (confirmDeleteImports) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteImports = false },
+            containerColor = Paper,
+            titleContentColor = Ink,
+            textContentColor = InkSoft,
+            title = { Text("delete every import?", fontFamily = ChangoFamily, fontSize = 22.sp, color = Ink) },
+            text = {
+                Text(
+                    "This removes all locally imported titles and their copied pages. Sample shelf titles and online entries stay.",
+                    fontFamily = QuicksandFamily,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = InkSoft
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeleteImports = false
+                        vm.deleteAllImports()
+                    }
+                ) {
+                    Text("delete", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = PinkHot)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteImports = false }) {
+                    Text("keep", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = InkSoft)
+                }
+            }
+        )
+    }
+
+    if (confirmRestore) {
+        AlertDialog(
+            onDismissRequest = { confirmRestore = false },
+            containerColor = Paper,
+            titleContentColor = Ink,
+            textContentColor = InkSoft,
+            title = { Text("restore a backup?", fontFamily = ChangoFamily, fontSize = 22.sp, color = Ink) },
+            text = {
+                Text(
+                    "Restoring replaces your current shelf, categories, history and settings with the backup file. This cannot be undone.",
+                    fontFamily = QuicksandFamily,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = InkSoft
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmRestore = false
+                        onRestore()
+                    }
+                ) {
+                    Text("choose file", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = PinkHot)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRestore = false }) {
+                    Text("cancel", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = InkSoft)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SettingLabel(text: String) {
+    Text(
+        text,
+        fontFamily = SilkscreenFamily,
+        fontSize = 8.sp,
+        color = InkSoft
+    )
+    Spacer(Modifier.height(6.dp))
+}
+
+@Composable
+private fun ChipRow(
+    options: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit
+) {
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        options.forEach { (value, label) ->
+            KizunaChip(label, selected = selected == value) { onSelect(value) }
+        }
+    }
+}
+
+@Composable
+private fun SettingToggle(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onToggle: () -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                fontFamily = QuicksandFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                color = Ink
+            )
+            Text(
+                subtitle,
+                fontFamily = QuicksandFamily,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = InkSoft
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = { onToggle() },
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Ink,
+                checkedTrackColor = LocalAccent.current,
+                checkedBorderColor = Ink,
+                uncheckedThumbColor = Paper,
+                uncheckedTrackColor = Lilac,
+                uncheckedBorderColor = Ink
+            )
+        )
+    }
+}
+
+@Composable
+private fun AccentDot(
+    name: String,
+    color: androidx.compose.ui.graphics.Color,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        Modifier
+            .size(38.dp)
+            .clip(CircleShape)
+            .background(color)
+            .border(if (selected) 3.dp else 2.dp, if (selected) Ink else Lilac, CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        if (selected) {
+            Icon(Icons.Default.Check, contentDescription = name, tint = Ink, modifier = Modifier.size(18.dp))
+        }
+    }
+}

@@ -1,0 +1,17 @@
+*.iml
+.gradle/
+.idea/
+.kotlin/
+.tmp-ext/
+build/
+app/build/
+captures/
+local.properties
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+build-log.txt
+sdk-image-log.txt
+replay_pid*.log
+hs_err_pid*.log

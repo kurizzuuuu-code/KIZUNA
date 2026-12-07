@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ink">#FF2F0A44</color>
+    <color name="plum">#FF3B1157</color>
+    <color name="grape">#FF6A2FA0</color>
+    <color name="violet">#FF8B4FD0</color>
+    <color name="orchid">#FFB57AE8</color>
+    <color name="lilac">#FFDCC4F7</color>
+    <color name="mist">#FFF3E8FF</color>
+    <color name="paper">#FFFFF8FF</color>
+    <color name="pink">#FFFF8ECB</color>
+    <color name="pink_hot">#FFFF4FA0</color>
+    <color name="lime">#FFC8FF64</color>
+    <color name="cyan">#FF7EE8FF</color>
+    <color name="yellow">#FFFFD84D</color>
+</resources>
