@@ -513,17 +513,36 @@ class KizunaRepository(private val context: Context) {
         })
     }
 
-    suspend fun saveProgress(mangaId: String, chapterId: String, page: Int, recordHistory: Boolean = true) = update { current ->
+    suspend fun saveProgress(
+        mangaId: String,
+        chapterId: String,
+        page: Int,
+        totalPages: Int = 0,
+        markRead: Boolean = false,
+        recordHistory: Boolean = true
+    ) = update { current ->
         val now = System.currentTimeMillis()
         val library = current.library.map { manga ->
             if (manga.id != mangaId) manga else {
                 val chapters = manga.chapters.map { chapter ->
                     if (chapter.id != chapterId) chapter else {
-                        val safePage = page.coerceIn(0, (chapter.pageCount - 1).coerceAtLeast(0))
+                        val effectiveCount = maxOf(chapter.pageCount, totalPages)
+                        val safePage = if (effectiveCount > 0) {
+                            page.coerceIn(0, effectiveCount - 1)
+                        } else {
+                            page.coerceAtLeast(0)
+                        }
+                        val reachedEnd = effectiveCount > 0 && safePage >= effectiveCount - 1
+                        val updatedHint = if (chapter.pages.isEmpty() && effectiveCount > chapter.pageCountHint) {
+                            effectiveCount
+                        } else {
+                            chapter.pageCountHint
+                        }
                         chapter.copy(
+                            pageCountHint = updatedHint,
                             lastPage = safePage,
                             lastReadAt = now,
-                            read = chapter.read || (chapter.pageCount > 0 && safePage >= chapter.pageCount - 1)
+                            read = chapter.read || markRead || reachedEnd
                         )
                     }
                 }

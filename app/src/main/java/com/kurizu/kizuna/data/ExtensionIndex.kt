@@ -56,8 +56,9 @@ internal object ExtensionIndex {
                 ?: o["code"].asLongOrNull()
                 ?: 0L
             val iconUrl = (o["iconUrl"].asStringOrNull()
-                ?: resources?.get("iconUrl").asStringOrNull())
-                ?.let { resolveRelativeUrl(base, it) }
+                ?: resources?.get("iconUrl").asStringOrNull()
+                ?: "icon/$pkg.png")
+                .let { resolveRelativeUrl(base, it) }
             val contentWarning = parseContentWarning(o["contentWarning"] ?: o["nsfw"])
             val sources = o["sources"].asArrayOrNull()?.mapNotNull { s ->
                 val so = s.asObjectOrNull() ?: return@mapNotNull null
@@ -123,7 +124,9 @@ internal object ExtensionIndex {
                         ?: ""
                 )
             } ?: emptyList()
-            AvailableExtension(name, pkg, versionName, versionCode, apkUrl, null, contentWarning, sources, repoUrl)
+            val iconUrl = (o["iconUrl"].asStringOrNull() ?: "icon/$pkg.png")
+                .let { resolveRelativeUrl(base, it) }
+            AvailableExtension(name, pkg, versionName, versionCode, apkUrl, iconUrl, contentWarning, sources, repoUrl)
         }
     }
 

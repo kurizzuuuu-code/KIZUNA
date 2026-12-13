@@ -1,13 +1,19 @@
 package com.kurizu.kizuna
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -35,6 +41,20 @@ class MainActivity : ComponentActivity() {
             val vm: KizunaViewModel = viewModel()
             val state by vm.state.collectAsStateWithLifecycle()
             val lifecycleOwner = LocalLifecycleOwner.current
+            val notifPermissionLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestPermission()
+            ) { }
+            LaunchedEffect(state.settings.autoUpdateLibrary) {
+                if (state.settings.autoUpdateLibrary && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+            }
             LaunchedEffect(pendingImport) {
                 pendingImport?.let { uri ->
                     pendingImport = null
@@ -48,7 +68,10 @@ class MainActivity : ComponentActivity() {
                 lifecycleOwner.lifecycle.addObserver(observer)
                 onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
             }
-            KizunaTheme(accentName = state.settings.accent) {
+            KizunaTheme(
+                accentName = state.settings.accent,
+                darkMode = state.settings.themeMode == "dark"
+            ) {
                 KizunaRoot(vm)
             }
         }

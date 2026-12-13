@@ -54,6 +54,7 @@ import com.kurizu.kizuna.ui.theme.ChangoFamily
 import com.kurizu.kizuna.ui.theme.Ink
 import com.kurizu.kizuna.ui.theme.InkSoft
 import com.kurizu.kizuna.ui.theme.Lilac
+import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
 import com.kurizu.kizuna.ui.theme.Mist
 import com.kurizu.kizuna.ui.theme.Orchid
 import com.kurizu.kizuna.ui.theme.Paper
@@ -69,6 +70,7 @@ fun DownloadsScreen(
     onOpenReader: (String, String) -> Unit,
     onBrowse: () -> Unit
 ) {
+    val palette = LocalKizunaPalette.current
     val downloads by vm.downloads.collectAsStateWithLifecycle()
     val storage by vm.storage.collectAsStateWithLifecycle()
     var confirmDeleteAll by remember { mutableStateOf(false) }
@@ -132,7 +134,7 @@ fun DownloadsScreen(
                         fontFamily = QuicksandFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp,
-                        color = Ink,
+                        color = palette.cardText,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -176,7 +178,7 @@ fun DownloadsScreen(
                             "queued (${dl.queuedItems.size})",
                             fontFamily = SilkscreenFamily,
                             fontSize = 7.sp,
-                            color = InkSoft
+                            color = palette.cardTextSoft
                         )
                         Spacer(Modifier.height(4.dp))
                         dl.queuedItems.take(25).forEach { (mId, cId) ->
@@ -195,7 +197,7 @@ fun DownloadsScreen(
                                             fontFamily = QuicksandFamily,
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 12.sp,
-                                            color = Ink,
+                                            color = palette.cardText,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -203,7 +205,7 @@ fun DownloadsScreen(
                                             m.title,
                                             fontFamily = SilkscreenFamily,
                                             fontSize = 7.sp,
-                                            color = InkSoft,
+                                            color = palette.cardTextSoft,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -282,7 +284,7 @@ fun DownloadsScreen(
                                 fontFamily = QuicksandFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 14.sp,
-                                color = Ink,
+                                color = palette.cardText,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -308,7 +310,7 @@ fun DownloadsScreen(
                             Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(Mist.copy(alpha = 0.45f))
+                                .background(palette.cardBgDim)
                                 .clickable { onOpenReader(manga.id, chapter.id) }
                                 .padding(horizontal = 8.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -319,7 +321,7 @@ fun DownloadsScreen(
                                     fontFamily = QuicksandFamily,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 12.sp,
-                                    color = Ink,
+                                    color = palette.cardText,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -327,7 +329,7 @@ fun DownloadsScreen(
                                     "${chapter.pages.size} pages · offline",
                                     fontFamily = SilkscreenFamily,
                                     fontSize = 7.sp,
-                                    color = InkSoft
+                                    color = palette.cardTextSoft
                                 )
                             }
                             IconButtonPixel(
@@ -349,14 +351,14 @@ fun DownloadsScreen(
     if (confirmDeleteAll) {
         AlertDialog(
             onDismissRequest = { confirmDeleteAll = false },
-            containerColor = Paper,
-            title = { Text("delete all downloads?", fontFamily = ChangoFamily, fontSize = 20.sp, color = Ink) },
+            containerColor = palette.cardBg,
+            title = { Text("delete all downloads?", fontFamily = ChangoFamily, fontSize = 20.sp, color = palette.cardText) },
             text = {
                 Text(
                     "Removes all $totalOfflineChapters downloaded offline chapters from storage. Your shelf and reading progress stay intact.",
                     fontFamily = QuicksandFamily,
                     fontSize = 13.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
             },
             confirmButton = {
@@ -367,7 +369,7 @@ fun DownloadsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmDeleteAll = false }) {
-                    Text("CANCEL", fontFamily = SilkscreenFamily, fontSize = 9.sp, color = Ink)
+                    Text("CANCEL", fontFamily = SilkscreenFamily, fontSize = 9.sp, color = palette.cardTextSoft)
                 }
             }
         )

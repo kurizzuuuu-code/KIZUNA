@@ -1,15 +1,17 @@
 package eu.kanade.tachiyomi.network
 
+import android.webkit.CookieManager
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Small in-memory cookie jar shared by extension requests and Coil.
+ * Cookie jar shared by extension requests, Coil, and Android's WebView CookieManager.
  *
- * Extensions frequently receive a session/clearance cookie from the site and need it on the
- * image CDN. Without a jar the cookie is dropped between requests and images fail with 403.
+ * When a user solves a Cloudflare check in Kizuna's in-app WebView, those clearance cookies
+ * are immediately visible to OkHttp and Coil.
  */
 class MemoryCookieJar : CookieJar {
 
@@ -25,17 +27,55 @@ class MemoryCookieJar : CookieJar {
             }
             purgeExpired()
         }
+        runCatching {
+            val cm = CookieManager.getInstance()
+            val urlStr = url.toString()
+            cookies.forEach { cm.setCookie(urlStr, it.toString()) }
+        }
     }
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        val merged = LinkedHashMap<String, Cookie>()
+        runCatching {
+            val raw = CookieManager.getInstance().getCookie(url.toString())
+            if (!raw.isNullOrBlank()) {
+                raw.split(';').forEach { pair ->
+                    val parsed = Cookie.parse(url, pair.trim())
+                    if (parsed != null) merged[parsed.name] = parsed
+                }
+            }
+        }
         synchronized(store) {
             purgeExpired()
-            return store.values.flatten().filter { it.matches(url) }
+            store.values.flatten().filter { it.matches(url) }.forEach { cookie ->
+                merged.putIfAbsent(cookie.name, cookie)
+            }
+        }
+        return merged.values.toList()
+    }
+
+    fun syncFromWebView(rawUrl: String) {
+        val httpUrl = rawUrl.toHttpUrlOrNull() ?: return
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.flush()
+            val raw = cm.getCookie(rawUrl) ?: return@runCatching
+            val parsed = raw.split(';').mapNotNull { Cookie.parse(httpUrl, it.trim()) }
+            if (parsed.isNotEmpty()) {
+                synchronized(store) {
+                    val bucket = store.getOrPut(httpUrl.host) { mutableListOf() }
+                    parsed.forEach { cookie ->
+                        bucket.removeAll { it.name == cookie.name && it.path == cookie.path }
+                        bucket += cookie
+                    }
+                }
+            }
         }
     }
 
     fun clear() {
         synchronized(store) { store.clear() }
+        runCatching { CookieManager.getInstance().removeAllCookies(null) }
     }
 
     private fun purgeExpired() {

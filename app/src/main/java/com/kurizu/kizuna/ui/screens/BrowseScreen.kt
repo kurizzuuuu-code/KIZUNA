@@ -1,5 +1,6 @@
 package com.kurizu.kizuna.ui.screens
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -63,6 +65,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,8 +76,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
 import com.kurizu.kizuna.KizunaViewModel
+import com.kurizu.kizuna.RemotePreviewInfo
 import com.kurizu.kizuna.data.ExtensionManager
 import com.kurizu.kizuna.data.Manga
 import com.kurizu.kizuna.data.PersistedState
@@ -82,6 +90,7 @@ import com.kurizu.kizuna.ui.components.CoverArt
 import com.kurizu.kizuna.ui.components.EmptyState
 import com.kurizu.kizuna.ui.components.IconButtonPixel
 import com.kurizu.kizuna.ui.components.KizunaChip
+import com.kurizu.kizuna.ui.components.KizunaLoadingMascot
 import com.kurizu.kizuna.ui.components.MangaCard
 import com.kurizu.kizuna.ui.components.PixelButton
 import com.kurizu.kizuna.ui.components.PixelTextField
@@ -95,6 +104,7 @@ import com.kurizu.kizuna.ui.theme.Ink
 import com.kurizu.kizuna.ui.theme.InkSoft
 import com.kurizu.kizuna.ui.theme.Lilac
 import com.kurizu.kizuna.ui.theme.LocalAccent
+import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
 import com.kurizu.kizuna.ui.theme.Mist
 import com.kurizu.kizuna.ui.theme.Orchid
 import com.kurizu.kizuna.ui.theme.Paper
@@ -105,7 +115,8 @@ import com.kurizu.kizuna.ui.theme.SilkscreenFamily
 @Composable
 fun BrowseScreen(
     vm: KizunaViewModel,
-    onOpenManga: (String) -> Unit
+    onOpenManga: (String) -> Unit,
+    onOpenWebView: (String, String) -> Unit = { _, _ -> }
 ) {
     val tab by vm.browseTab.collectAsStateWithLifecycle()
     val activeSourceId by vm.activeSourceId.collectAsStateWithLifecycle()
@@ -136,7 +147,7 @@ fun BrowseScreen(
         }
         when (tab) {
             "extensions" -> ExtensionsTab(vm)
-            else -> SourcesTab(vm, onOpenManga, activeSourceId)
+            else -> SourcesTab(vm, onOpenManga, activeSourceId, onOpenWebView)
         }
     }
 }
@@ -148,22 +159,23 @@ private fun BrowseTabButton(
     selected: Boolean,
     onClick: () -> Unit
 ) {
+    val palette = LocalKizunaPalette.current
     Row(
         Modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) LocalAccent.current else Paper)
-            .border(2.5.dp, Ink, RoundedCornerShape(10.dp))
+            .background(if (selected) LocalAccent.current else palette.chipBg)
+            .border(2.5.dp, palette.border, RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Icon(icon, null, tint = Ink, modifier = Modifier.size(15.dp))
+        Icon(icon, null, tint = if (selected) Ink else palette.chipText, modifier = Modifier.size(15.dp))
         Text(
             label,
             fontFamily = SilkscreenFamily,
             fontSize = 8.sp,
-            color = Ink
+            color = if (selected) Ink else palette.chipText
         )
     }
 }
@@ -175,14 +187,16 @@ private data class SourceEntry(
     val name: String,
     val language: String,
     val subtitle: String,
-    val badge: String
+    val badge: String,
+    val packageName: String? = null
 )
 
 @Composable
 private fun SourcesTab(
     vm: KizunaViewModel,
     onOpenManga: (String) -> Unit,
-    activeSourceId: String?
+    activeSourceId: String?,
+    onOpenWebView: (String, String) -> Unit
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val installedExts by vm.installedExtensions.collectAsStateWithLifecycle()
@@ -190,7 +204,7 @@ private fun SourcesTab(
     if (activeSourceId == null) {
         SourceList(vm, state, installedExts, onOpenManga)
     } else {
-        SourceBrowser(vm, onOpenManga, activeSourceId, state, installedExts)
+        SourceBrowser(vm, onOpenManga, activeSourceId, state, installedExts, onOpenWebView)
     }
 }
 
@@ -207,6 +221,12 @@ private fun SourceList(
     val globalSearch by vm.globalSearch.collectAsStateWithLifecycle()
     val pinned = state.settings.pinnedSourceIds
 
+    LaunchedEffect(globalSearch.active, globalSearch.query) {
+        if (globalSearch.active && globalSearch.query.isNotBlank() && query != globalSearch.query) {
+            query = globalSearch.query
+        }
+    }
+
     val entries = remember(installedExts) {
         buildList {
             add(SourceEntry("mangadex", "MangaDex", "en", "Global scanlation catalogue · official API", "built-in"))
@@ -221,7 +241,8 @@ private fun SourceList(
                                 name = source.name,
                                 language = source.lang.ifBlank { "all" }.lowercase(),
                                 subtitle = ext.name,
-                                badge = "extension"
+                                badge = "extension",
+                                packageName = ext.packageName
                             )
                         )
                     }
@@ -375,21 +396,17 @@ private fun SourceList(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (globalSearch.searching) {
-                            CircularProgressIndicator(
-                                color = PinkHot,
-                                trackColor = Lilac.copy(alpha = 0.35f),
-                                strokeWidth = 2.5.dp,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(Modifier.width(10.dp))
+                            KizunaLoadingMascot(size = 44.dp, showBar = false)
+                            Spacer(Modifier.width(8.dp))
                         }
                         Column(Modifier.weight(1f)) {
+                            val palette = LocalKizunaPalette.current
                             Text(
                                 "“${globalSearch.query}”",
                                 fontFamily = QuicksandFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 14.sp,
-                                color = Ink,
+                                color = palette.cardText,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -402,7 +419,7 @@ private fun SourceList(
                                 },
                                 fontFamily = SilkscreenFamily,
                                 fontSize = 7.sp,
-                                color = InkSoft
+                                color = palette.cardTextSoft
                             )
                         }
                         Spacer(Modifier.width(8.dp))
@@ -424,7 +441,7 @@ private fun SourceList(
                             "No matches for “${globalSearch.query}” in the searched sources. Try another spelling, or unpin sources to scan everything.",
                             fontFamily = QuicksandFamily,
                             fontSize = 13.sp,
-                            color = InkSoft
+                            color = LocalKizunaPalette.current.cardTextSoft
                         )
                     }
                 }
@@ -534,7 +551,7 @@ private fun SourceList(
                             fontFamily = QuicksandFamily,
                             fontSize = 12.sp,
                             lineHeight = 18.sp,
-                            color = InkSoft
+                            color = LocalKizunaPalette.current.cardTextSoft
                         )
                         Spacer(Modifier.height(6.dp))
                         failedExtensions.forEach { ext ->
@@ -578,7 +595,7 @@ private fun SourceList(
                         fontFamily = QuicksandFamily,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
-                        color = InkSoft
+                        color = LocalKizunaPalette.current.cardTextSoft
                     )
                 }
             }
@@ -588,7 +605,9 @@ private fun SourceList(
     selectedGlobal?.let { (res, item) ->
         RemoteDetailDialog(
             item = item,
+            sourceId = res.sourceId,
             badge = res.sourceName,
+            vm = vm,
             onDismiss = { selectedGlobal = null },
             onAdd = {
                 selectedGlobal = null
@@ -612,6 +631,15 @@ private fun SourceRow(
     onPin: () -> Unit,
     onClick: () -> Unit
 ) {
+    val palette = LocalKizunaPalette.current
+    val context = LocalContext.current
+    val appIconBitmap = remember(entry.packageName) {
+        entry.packageName?.let { pkg ->
+            runCatching {
+                context.packageManager.getApplicationIcon(pkg).toBitmap(128, 128).asImageBitmap()
+            }.getOrNull()
+        }
+    }
     Box(
         Modifier
             .fillMaxWidth()
@@ -622,14 +650,14 @@ private fun SourceRow(
                 .matchParentSize()
                 .padding(top = 4.dp)
                 .clip(RoundedCornerShape(13.dp))
-                .background(Ink.copy(alpha = 0.9f))
+                .background(palette.shadow)
         )
         Row(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(13.dp))
-                .background(Paper)
-                .border(2.5.dp, Ink, RoundedCornerShape(13.dp))
+                .background(palette.cardBg)
+                .border(2.5.dp, palette.border, RoundedCornerShape(13.dp))
                 .clickable(onClick = onClick)
                 .padding(horizontal = 10.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -638,16 +666,46 @@ private fun SourceRow(
                 Modifier
                     .size(42.dp)
                     .clip(RoundedCornerShape(9.dp))
-                    .background(if (entry.id.startsWith("ext:")) Mist else LocalAccent.current)
-                    .border(2.dp, Ink, RoundedCornerShape(9.dp)),
+                    .background(
+                        when {
+                            appIconBitmap != null -> Paper
+                            entry.id == "mangadex" -> Color(0xFFFF6740)
+                            entry.id == "local" -> LocalAccent.current
+                            else -> Mist
+                        }
+                    )
+                    .border(2.dp, palette.border, RoundedCornerShape(9.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    entry.name.take(2).uppercase(),
-                    fontFamily = ChangoFamily,
-                    fontSize = 15.sp,
-                    color = Ink
-                )
+                when {
+                    appIconBitmap != null -> {
+                        Image(
+                            bitmap = appIconBitmap,
+                            contentDescription = entry.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    entry.id == "local" -> {
+                        Icon(Icons.Default.FolderOpen, contentDescription = "Local files", tint = Ink, modifier = Modifier.size(22.dp))
+                    }
+                    entry.id == "mangadex" -> {
+                        Text(
+                            "MD",
+                            fontFamily = ChangoFamily,
+                            fontSize = 15.sp,
+                            color = Paper
+                        )
+                    }
+                    else -> {
+                        Text(
+                            entry.name.take(2).uppercase(),
+                            fontFamily = ChangoFamily,
+                            fontSize = 15.sp,
+                            color = Ink
+                        )
+                    }
+                }
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
@@ -656,7 +714,7 @@ private fun SourceRow(
                     fontFamily = QuicksandFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
-                    color = Ink,
+                    color = palette.cardText,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -664,7 +722,7 @@ private fun SourceRow(
                     entry.subtitle,
                     fontFamily = QuicksandFamily,
                     fontSize = 11.sp,
-                    color = InkSoft,
+                    color = palette.cardTextSoft,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -683,7 +741,7 @@ private fun SourceRow(
                 onClick = onPin
             )
             Spacer(Modifier.width(4.dp))
-            Icon(Icons.Default.ChevronRight, null, tint = InkSoft, modifier = Modifier.size(18.dp))
+            Icon(Icons.Default.ChevronRight, null, tint = palette.cardTextSoft, modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -694,10 +752,17 @@ private fun SourceBrowser(
     onOpenManga: (String) -> Unit,
     activeSourceId: String,
     state: PersistedState,
-    installedExts: List<ExtensionManager.InstalledExtension>
+    installedExts: List<ExtensionManager.InstalledExtension>,
+    onOpenWebView: (String, String) -> Unit
 ) {
     val extensionMode = activeSourceId.startsWith("ext:")
     val sourceId = activeSourceId.removePrefix("ext:").toLongOrNull()
+    val matchedSource = installedExts.flatMap { it.sources }.firstOrNull { it.id == sourceId }
+    val sourceWebUrl = when {
+        activeSourceId == "mangadex" -> "https://mangadex.org"
+        matchedSource is eu.kanade.tachiyomi.source.online.HttpSource -> matchedSource.baseUrl
+        else -> null
+    }
     val sourceName = when {
         activeSourceId == "mangadex" -> "MangaDex"
         activeSourceId == "local" -> "Local files"
@@ -764,6 +829,15 @@ private fun SourceBrowser(
                             color = Lilac
                         )
                     }
+                    if (!sourceWebUrl.isNullOrBlank()) {
+                        IconButtonPixel(
+                            icon = Icons.Default.Language,
+                            contentDescription = "Open in WebView",
+                            accent = Mist,
+                            onClick = { onOpenWebView(sourceWebUrl, sourceName) }
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
                     IconButtonPixel(
                         icon = Icons.Default.Refresh,
                         contentDescription = "Refresh",
@@ -811,21 +885,57 @@ private fun SourceBrowser(
                     Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    KizunaChip(
-                        text = "popular now",
-                        selected = browseState.query.isBlank(),
-                        onClick = {
-                            query = ""
-                            if (extensionMode) vm.loadExtensionPopular(force = true) else vm.loadPopular(force = true)
-                        }
-                    )
+                    listOf(
+                        "popular" to "popular",
+                        "newest" to "newest",
+                        "oldest" to "oldest"
+                    ).forEach { (key, label) ->
+                        KizunaChip(
+                            text = label,
+                            selected = browseState.sort == key,
+                            onClick = {
+                                if (extensionMode) vm.setExtensionSort(key) else vm.setRemoteSort(key)
+                            }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "Action", "Comedy", "Fantasy", "Romance", "Adventure",
+                        "Drama", "Isekai", "Sci-Fi", "Horror", "Slice of Life",
+                        "Mystery", "Psychological"
+                    ).forEach { tag ->
+                        val activeTag = browseState.tag.equals(tag, ignoreCase = true)
+                        KizunaChip(
+                            text = tag.lowercase(),
+                            selected = activeTag,
+                            onClick = {
+                                if (extensionMode) vm.toggleExtensionTag(tag) else vm.toggleRemoteTag(tag)
+                            }
+                        )
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    if (browseState.query.isBlank()) {
-                        "Most-followed titles from $sourceName."
-                    } else {
-                        "Results for “${browseState.query}”."
+                    buildString {
+                        when {
+                            browseState.query.isNotBlank() && !browseState.tag.isNullOrBlank() ->
+                                append("Results for “${browseState.query}” · tag ${browseState.tag} (${browseState.sort}).")
+                            browseState.query.isNotBlank() ->
+                                append("Results for “${browseState.query}” (${browseState.sort}).")
+                            !browseState.tag.isNullOrBlank() ->
+                                append("${browseState.tag} titles from $sourceName (${browseState.sort}).")
+                            browseState.sort == "newest" ->
+                                append("Latest & newest titles from $sourceName.")
+                            browseState.sort == "oldest" ->
+                                append("Oldest titles from $sourceName.")
+                            else ->
+                                append("Most-followed titles from $sourceName.")
+                        }
                     },
                     fontFamily = QuicksandFamily,
                     fontSize = 12.sp,
@@ -837,20 +947,19 @@ private fun SourceBrowser(
 
         if (browseState.loading) {
             item(span = { GridItemSpan(maxLineSpan) }) {
+                val palette = LocalKizunaPalette.current
                 WindowCard(title = "net.load", badge = sourceName, modifier = Modifier.fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(
-                            color = PinkHot,
-                            trackColor = Lilac.copy(alpha = 0.35f),
-                            strokeWidth = 3.dp,
-                            modifier = Modifier.size(26.dp)
-                        )
-                        Spacer(Modifier.width(12.dp))
+                    Column(
+                        Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        KizunaLoadingMascot(size = 84.dp, showBar = true)
+                        Spacer(Modifier.height(8.dp))
                         Text(
                             "asking $sourceName for something good...",
                             fontFamily = QuicksandFamily,
                             fontSize = 13.sp,
-                            color = Ink
+                            color = palette.cardText
                         )
                     }
                 }
@@ -865,7 +974,7 @@ private fun SourceBrowser(
                         fontFamily = QuicksandFamily,
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
-                        color = Ink
+                        color = LocalKizunaPalette.current.cardText
                     )
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -874,6 +983,11 @@ private fun SourceBrowser(
                                 if (extensionMode) vm.loadExtensionPopular(force = true) else vm.loadPopular(force = true)
                             } else {
                                 if (extensionMode) vm.searchExtension(browseState.query) else vm.searchRemote(browseState.query)
+                            }
+                        }
+                        if (!sourceWebUrl.isNullOrBlank()) {
+                            PixelButton("webview", icon = Icons.Default.Language, accent = Mist) {
+                                onOpenWebView(sourceWebUrl, sourceName)
                             }
                         }
                         PixelButton("popular", accent = Mist) {
@@ -906,7 +1020,7 @@ private fun SourceBrowser(
                         "No titles came back. Try a shorter search, or refresh the popular shelf.",
                         fontFamily = QuicksandFamily,
                         fontSize = 13.sp,
-                        color = InkSoft
+                        color = LocalKizunaPalette.current.cardTextSoft
                     )
                 }
             }
@@ -922,12 +1036,7 @@ private fun SourceBrowser(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (browseState.loadingMore) {
-                        CircularProgressIndicator(
-                            color = PinkHot,
-                            trackColor = Lilac.copy(alpha = 0.35f),
-                            strokeWidth = 3.dp,
-                            modifier = Modifier.size(22.dp)
-                        )
+                        KizunaLoadingMascot(size = 56.dp)
                     } else if (!browseState.endReached) {
                         PixelButton("load more", icon = Icons.Default.Add) {
                             if (extensionMode) vm.loadMoreExtension() else vm.loadMoreRemote()
@@ -943,7 +1052,9 @@ private fun SourceBrowser(
     selected?.let { item ->
         RemoteDetailDialog(
             item = item,
+            sourceId = activeSourceId,
             badge = sourceName,
+            vm = vm,
             onDismiss = { selected = null },
             onAdd = {
                 val target = item
@@ -1083,35 +1194,62 @@ private fun ExtensionsTab(vm: KizunaViewModel) {
                 titleIcon = Icons.Default.Extension,
                 modifier = Modifier.fillMaxWidth()
             ) {
+                val palette = LocalKizunaPalette.current
                 if (installed.isEmpty()) {
                     Text(
                         "No extensions installed yet. Install one below, then it will appear in the Sources tab.",
                         fontFamily = QuicksandFamily,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
-                        color = InkSoft
+                        color = palette.cardTextSoft
                     )
                 } else {
+                    val ctx = LocalContext.current
                     installed.forEach { ext ->
+                        val apkIcon = remember(ext.packageName) {
+                            runCatching {
+                                ctx.packageManager.getApplicationIcon(ext.packageName).toBitmap(128, 128).asImageBitmap()
+                            }.getOrNull()
+                        }
                         Row(
                             Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Box(
+                                Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (apkIcon != null) Paper else Mist)
+                                    .border(2.dp, palette.border, RoundedCornerShape(8.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (apkIcon != null) {
+                                    Image(
+                                        bitmap = apkIcon,
+                                        contentDescription = ext.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Icon(Icons.Default.Extension, null, tint = Ink, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            Spacer(Modifier.width(10.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(
                                     ext.name,
                                     fontFamily = QuicksandFamily,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
-                                    color = Ink
+                                    color = palette.cardText
                                 )
                                 Text(
                                     "v${ext.versionName} · ${ext.sources.size} source${if (ext.sources.size == 1) "" else "s"} · ${ext.packageName}",
                                     fontFamily = SilkscreenFamily,
                                     fontSize = 7.sp,
-                                    color = InkSoft,
+                                    color = palette.cardTextSoft,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -1292,12 +1430,13 @@ private fun RepositoriesCard(
         titleIcon = Icons.Default.Storage,
         modifier = Modifier.fillMaxWidth()
     ) {
+        val palette = LocalKizunaPalette.current
         if (repos.isEmpty()) {
             Text(
                 "No repositories. Add the Keiyoushi index or your own index.json below.",
                 fontFamily = QuicksandFamily,
                 fontSize = 12.sp,
-                color = InkSoft
+                color = palette.cardTextSoft
             )
         }
         repos.forEach { url ->
@@ -1314,13 +1453,13 @@ private fun RepositoriesCard(
                         fontFamily = QuicksandFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
-                        color = Ink
+                        color = palette.cardText
                     )
                     Text(
                         url,
                         fontFamily = SilkscreenFamily,
                         fontSize = 7.sp,
-                        color = InkSoft,
+                        color = palette.cardTextSoft,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -1394,31 +1533,66 @@ private fun ExtensionRow(
             .fillMaxWidth()
             .padding(bottom = 2.dp)
     ) {
+        val palette = LocalKizunaPalette.current
+        val ctx = LocalContext.current
+        val installedApkIcon = remember(ext.packageName, isInstalled) {
+            if (!isInstalled) null else runCatching {
+                ctx.packageManager.getApplicationIcon(ext.packageName).toBitmap(128, 128).asImageBitmap()
+            }.getOrNull()
+        }
+        var remoteIconFailed by remember(ext.iconUrl) { mutableStateOf(false) }
         Box(
             Modifier
                 .matchParentSize()
                 .padding(top = 4.dp)
                 .clip(RoundedCornerShape(13.dp))
-                .background(Ink.copy(alpha = 0.9f))
+                .background(palette.shadow)
         )
         Row(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(13.dp))
-                .background(Paper)
-                .border(2.5.dp, Ink, RoundedCornerShape(13.dp))
+                .background(palette.cardBg)
+                .border(2.5.dp, palette.border, RoundedCornerShape(13.dp))
                 .padding(horizontal = 10.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 Modifier
-                    .size(38.dp)
+                    .size(40.dp)
                     .clip(RoundedCornerShape(9.dp))
-                    .background(if (hasUpdate) LocalAccent.current else Mist)
-                    .border(2.dp, Ink, RoundedCornerShape(9.dp)),
+                    .background(
+                        when {
+                            installedApkIcon != null || (!ext.iconUrl.isNullOrBlank() && !remoteIconFailed) -> Paper
+                            hasUpdate -> LocalAccent.current
+                            else -> Mist
+                        }
+                    )
+                    .border(2.dp, palette.border, RoundedCornerShape(9.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Default.Extension, null, tint = Ink, modifier = Modifier.size(18.dp))
+                when {
+                    installedApkIcon != null -> {
+                        Image(
+                            bitmap = installedApkIcon,
+                            contentDescription = ext.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    !ext.iconUrl.isNullOrBlank() && !remoteIconFailed -> {
+                        AsyncImage(
+                            model = ext.iconUrl,
+                            contentDescription = ext.name,
+                            contentScale = ContentScale.Crop,
+                            onError = { remoteIconFailed = true },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    else -> {
+                        Icon(Icons.Default.Extension, null, tint = Ink, modifier = Modifier.size(18.dp))
+                    }
+                }
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
@@ -1427,7 +1601,7 @@ private fun ExtensionRow(
                     fontFamily = QuicksandFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 13.sp,
-                    color = Ink,
+                    color = palette.cardText,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1436,7 +1610,7 @@ private fun ExtensionRow(
                         if (languages.isBlank()) "" else " · $languages",
                     fontFamily = SilkscreenFamily,
                     fontSize = 7.sp,
-                    color = InkSoft,
+                    color = palette.cardTextSoft,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1559,10 +1733,20 @@ private fun RemoteCard(
 @Composable
 private fun RemoteDetailDialog(
     item: RemoteManga,
+    sourceId: String,
     badge: String,
+    vm: KizunaViewModel,
     onDismiss: () -> Unit,
     onAdd: () -> Unit
 ) {
+    val palette = LocalKizunaPalette.current
+    var preview by remember(sourceId, item.id) { mutableStateOf(RemotePreviewInfo(loading = true)) }
+    LaunchedEffect(sourceId, item.id) {
+        preview = vm.fetchRemotePreview(sourceId, item)
+    }
+    val displayAuthor = preview.author ?: item.author
+    val displayDesc = preview.description ?: item.description
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -1582,7 +1766,7 @@ private fun RemoteDetailDialog(
             ) {
                 Column(
                     Modifier
-                        .heightIn(max = 520.dp)
+                        .heightIn(max = 540.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
                     Row {
@@ -1591,7 +1775,7 @@ private fun RemoteDetailDialog(
                                 .width(104.dp)
                                 .aspectRatio(0.68f)
                                 .clip(RoundedCornerShape(12.dp))
-                                .border(3.dp, Ink, RoundedCornerShape(12.dp))
+                                .border(3.dp, palette.border, RoundedCornerShape(12.dp))
                         ) {
                             CoverArt(item.coverUrl, Modifier.fillMaxSize(), item.title)
                         }
@@ -1602,29 +1786,62 @@ private fun RemoteDetailDialog(
                                 fontFamily = ChangoFamily,
                                 fontSize = 23.sp,
                                 lineHeight = 25.sp,
-                                color = Ink
+                                color = palette.cardText
                             )
-                            if (item.author.isNotBlank()) {
+                            if (displayAuthor.isNotBlank()) {
                                 Spacer(Modifier.height(3.dp))
                                 Text(
-                                    "by ${item.author}",
+                                    "by $displayAuthor",
                                     fontFamily = QuicksandFamily,
                                     fontWeight = FontWeight.Medium,
                                     fontSize = 12.sp,
-                                    color = InkSoft
+                                    color = palette.cardTextSoft
                                 )
                             }
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                listOfNotNull(
-                                    item.publicationStatus.replaceFirstChar { it.uppercase() }
-                                        .takeIf { it.isNotBlank() },
-                                    item.year.takeIf { it.isNotBlank() }
-                                ).joinToString(" · "),
+                                when {
+                                    preview.loading -> "checking chapters..."
+                                    preview.chapterCount != null -> {
+                                        val c = preview.chapterCount ?: 0
+                                        "$c chapter${if (c == 1) "" else "s"}"
+                                    }
+                                    else -> "chapters unavailable"
+                                },
                                 fontFamily = SilkscreenFamily,
                                 fontSize = 8.sp,
-                                color = Orchid
+                                color = Ink,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (preview.chapterCount != null) LocalAccent.current else Mist)
+                                    .border(1.5.dp, palette.border, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
                             )
+                            preview.latestChapter?.takeIf { it.isNotBlank() }?.let { latest ->
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    "latest: $latest",
+                                    fontFamily = QuicksandFamily,
+                                    fontSize = 11.sp,
+                                    color = palette.cardTextSoft,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            val metaLine = listOfNotNull(
+                                item.publicationStatus.replaceFirstChar { it.uppercase() }
+                                    .takeIf { it.isNotBlank() },
+                                item.year.takeIf { it.isNotBlank() }
+                            ).joinToString(" · ")
+                            if (metaLine.isNotBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    metaLine,
+                                    fontFamily = SilkscreenFamily,
+                                    fontSize = 8.sp,
+                                    color = Orchid
+                                )
+                            }
                             if (item.tags.isNotEmpty()) {
                                 Spacer(Modifier.height(8.dp))
                                 FlowRow(
@@ -1641,7 +1858,7 @@ private fun RemoteDetailDialog(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(5.dp))
                                                 .background(Mist)
-                                                .border(1.5.dp, Ink, RoundedCornerShape(5.dp))
+                                                .border(1.5.dp, palette.border, RoundedCornerShape(5.dp))
                                                 .padding(horizontal = 5.dp, vertical = 2.dp)
                                         )
                                     }
@@ -1651,11 +1868,11 @@ private fun RemoteDetailDialog(
                     }
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        item.description.ifBlank { "No synopsis yet. Still looks interesting though." },
+                        displayDesc.ifBlank { "No synopsis yet. Still looks interesting though." },
                         fontFamily = QuicksandFamily,
                         fontSize = 13.sp,
                         lineHeight = 20.sp,
-                        color = InkSoft
+                        color = palette.cardTextSoft
                     )
                     Spacer(Modifier.height(16.dp))
                     PixelButton(

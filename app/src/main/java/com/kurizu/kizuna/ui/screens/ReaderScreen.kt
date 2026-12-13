@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -29,7 +30,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -38,6 +41,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewCarousel
@@ -59,6 +63,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -82,6 +87,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -93,6 +100,7 @@ import com.kurizu.kizuna.data.Manga
 import com.kurizu.kizuna.data.PersistedState
 import com.kurizu.kizuna.data.Settings
 import com.kurizu.kizuna.ui.components.IconButtonPixel
+import com.kurizu.kizuna.ui.components.KizunaLoadingMascot
 import com.kurizu.kizuna.ui.components.PixelButton
 import com.kurizu.kizuna.ui.components.WindowCard
 import com.kurizu.kizuna.ui.components.imageModel
@@ -100,6 +108,7 @@ import com.kurizu.kizuna.ui.theme.ChangoFamily
 import com.kurizu.kizuna.ui.theme.Ink
 import com.kurizu.kizuna.ui.theme.Lilac
 import com.kurizu.kizuna.ui.theme.LocalAccent
+import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
 import com.kurizu.kizuna.ui.theme.Mist
 import com.kurizu.kizuna.ui.theme.Night
 import com.kurizu.kizuna.ui.theme.Paper
@@ -161,7 +170,7 @@ fun ReaderScreen(
                     "That chapter isn't available anymore.",
                     fontFamily = QuicksandFamily,
                     fontSize = 13.sp,
-                    color = Ink
+                    color = LocalKizunaPalette.current.cardText
                 )
                 Spacer(Modifier.height(12.dp))
                 PixelButton("go back", onClick = onBack)
@@ -200,12 +209,7 @@ fun ReaderScreen(
                     Modifier.align(Alignment.Center),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    CircularProgressIndicator(
-                        color = PinkHot,
-                        trackColor = Lilac.copy(alpha = 0.35f),
-                        strokeWidth = 3.dp,
-                        modifier = Modifier.size(34.dp)
-                    )
+                    KizunaLoadingMascot(size = 96.dp, showBar = true)
                     Spacer(Modifier.height(12.dp))
                     Text(
                         "loading pages...",
@@ -228,7 +232,7 @@ fun ReaderScreen(
                             fontFamily = QuicksandFamily,
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
-                            color = Ink
+                            color = LocalKizunaPalette.current.cardText
                         )
                         Spacer(Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -249,7 +253,9 @@ fun ReaderScreen(
                     onBack = onBack,
                     onOpenReader = onOpenReader,
                     onLoadChapterPages = { targetChapterId -> vm.pagesFor(mangaId, targetChapterId) },
-                    onProgress = { cId, page -> vm.saveProgress(mangaId, cId, page) },
+                    onProgress = { cId, page, totalPages, markRead ->
+                        vm.saveProgress(mangaId, cId, page, totalPages, markRead)
+                    },
                     onToggleMode = {
                         vm.updateSettings {
                             it.copy(readerMode = if (it.readerMode == "vertical") "paged" else "vertical")
@@ -292,7 +298,7 @@ private fun ReaderBody(
     onBack: () -> Unit,
     onOpenReader: (String, String) -> Unit,
     onLoadChapterPages: suspend (String) -> Result<List<String>>,
-    onProgress: (String, Int) -> Unit,
+    onProgress: (String, Int, Int, Boolean) -> Unit,
     onToggleMode: () -> Unit,
     onToggleDirection: () -> Unit
 ) {
@@ -347,13 +353,30 @@ private fun ReaderBody(
         }
         return
     }
-    val pagerState = rememberPagerState(initialPage = startPage) { firstChapterPages.size }
+    val initialChapterIndex = readingChapters.indexOfFirst { it.id == chapter.id }
+    val nextChapterInPaged = if (initialChapterIndex >= 0) readingChapters.getOrNull(initialChapterIndex + 1) else null
+    val hasNextInPaged = nextChapterInPaged != null
+    val pagerTotalCount = if (hasNextInPaged) firstChapterPages.size + 1 else firstChapterPages.size
+    val pagerState = rememberPagerState(initialPage = startPage) { pagerTotalCount }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = startPage)
     val scope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
     var chrome by remember { mutableStateOf(true) }
+    var showChapterPicker by remember { mutableStateOf(false) }
+    var verticalScale by remember { mutableFloatStateOf(1f) }
+    var verticalOffsetX by remember { mutableFloatStateOf(0f) }
 
     val vertical = settings.readerMode == "vertical"
+
+    // In horizontal (paged) mode, swiping past the last page automatically opens the next chapter.
+    var pagedAdvanceTriggered by remember(chapter.id) { mutableStateOf(false) }
+    LaunchedEffect(vertical, pagerState.currentPage, firstChapterPages.size, nextChapterInPaged?.id) {
+        if (!vertical && hasNextInPaged && pagerState.currentPage >= firstChapterPages.size && !pagedAdvanceTriggered) {
+            pagedAdvanceTriggered = true
+            onProgress(chapter.id, firstChapterPages.lastIndex, firstChapterPages.size, true)
+            nextChapterInPaged?.let { next -> onOpenReader(manga.id, next.id) }
+        }
+    }
 
     val activePosition by remember(vertical, verticalItems, firstChapterPages.size, chapter) {
         derivedStateOf {
@@ -377,6 +400,7 @@ private fun ReaderBody(
     val activePageCount = activePosition.third.coerceAtLeast(1)
     val latestChapterId by rememberUpdatedState(activeChapter.id)
     val latestPage by rememberUpdatedState(currentPage)
+    val latestPageCount by rememberUpdatedState(activePageCount)
 
     val lastLoadedChapter = loadedChapters.lastOrNull()?.chapter ?: chapter
     val lastLoadedIndex = readingChapters.indexOfFirst { it.id == lastLoadedChapter.id }
@@ -416,15 +440,52 @@ private fun ReaderBody(
         }
     }
 
-    // Mark previous chapters as completed once the user scrolls into the next chapter.
+    // Track chapters already marked read during this reader session so we don't spam writes.
+    val markedReadIds = remember(chapter.id) { mutableSetOf<String>() }
+
+    // Mark previous chapters as completed once the user scrolls into a later chapter.
     var lastTrackedChapterId by remember(chapter.id) { mutableStateOf(chapter.id) }
-    LaunchedEffect(activeChapter.id) {
-        if (activeChapter.id != lastTrackedChapterId) {
-            val prev = loadedChapters.firstOrNull { it.chapter.id == lastTrackedChapterId }
-            if (prev != null && prev.pages.isNotEmpty()) {
-                onProgress(prev.chapter.id, prev.pages.lastIndex)
+    LaunchedEffect(activeChapter.id, loadedChapters.size) {
+        val activeIdx = loadedChapters.indexOfFirst { it.chapter.id == activeChapter.id }
+        if (activeIdx > 0) {
+            for (i in 0 until activeIdx) {
+                val prev = loadedChapters[i]
+                if (prev.pages.isNotEmpty() && markedReadIds.add(prev.chapter.id)) {
+                    onProgress(prev.chapter.id, prev.pages.lastIndex, prev.pages.size, true)
+                }
             }
+        }
+        if (activeChapter.id != lastTrackedChapterId) {
             lastTrackedChapterId = activeChapter.id
+        }
+    }
+
+    // In vertical mode, also mark a chapter read as soon as its final page is visible at the bottom.
+    val finishedVisibleChapter by remember(vertical, verticalItems) {
+        derivedStateOf {
+            if (!vertical || verticalItems.isEmpty()) return@derivedStateOf null
+            val visibleInfos = listState.layoutInfo.visibleItemsInfo
+            val lastVisibleIdx = visibleInfos.lastOrNull()?.index ?: return@derivedStateOf null
+            val lastItem = verticalItems.getOrNull(lastVisibleIdx)
+            when (lastItem) {
+                is VerticalItem.Divider -> {
+                    val before = verticalItems.getOrNull(lastVisibleIdx - 1) as? VerticalItem.PageItem
+                    before?.let { Triple(it.chapter.id, it.totalPages - 1, it.totalPages) }
+                }
+                is VerticalItem.PageItem -> {
+                    if (lastItem.pageIndex >= lastItem.totalPages - 1 && !listState.canScrollForward) {
+                        Triple(lastItem.chapter.id, lastItem.totalPages - 1, lastItem.totalPages)
+                    } else null
+                }
+                null -> null
+            }
+        }
+    }
+
+    LaunchedEffect(finishedVisibleChapter) {
+        val fin = finishedVisibleChapter ?: return@LaunchedEffect
+        if (markedReadIds.add(fin.first)) {
+            onProgress(fin.first, fin.second, fin.third, true)
         }
     }
 
@@ -432,13 +493,17 @@ private fun ReaderBody(
         runCatching { focusRequester.requestFocus() }
     }
 
-    LaunchedEffect(activeChapter.id, currentPage) {
-        delay(500)
-        onProgress(activeChapter.id, currentPage)
+    LaunchedEffect(activeChapter.id, currentPage, activePageCount) {
+        val atEnd = currentPage >= activePageCount - 1
+        if (!atEnd) delay(400)
+        if (atEnd) markedReadIds.add(activeChapter.id)
+        onProgress(activeChapter.id, currentPage, activePageCount, atEnd)
     }
 
     DisposableEffect(Unit) {
-        onDispose { onProgress(latestChapterId, latestPage) }
+        onDispose {
+            onProgress(latestChapterId, latestPage, latestPageCount, latestPage >= latestPageCount - 1)
+        }
     }
 
     fun goTo(page: Int) {
@@ -457,7 +522,7 @@ private fun ReaderBody(
 
     fun nextPage() {
         if (!vertical && currentPage >= activePageCount - 1 && nextAfterActive != null) {
-            onProgress(activeChapter.id, activePageCount - 1)
+            onProgress(activeChapter.id, activePageCount - 1, activePageCount, true)
             onOpenReader(manga.id, nextAfterActive.id)
         } else if (vertical && currentPage >= activePageCount - 1) {
             val nextIdx = verticalItems.indexOfFirst {
@@ -466,7 +531,7 @@ private fun ReaderBody(
             if (nextIdx >= 0) {
                 scope.launch { listState.animateScrollToItem(nextIdx) }
             } else if (nextAfterActive != null) {
-                onProgress(activeChapter.id, activePageCount - 1)
+                onProgress(activeChapter.id, activePageCount - 1, activePageCount, true)
                 onOpenReader(manga.id, nextAfterActive.id)
             }
         } else {
@@ -503,75 +568,113 @@ private fun ReaderBody(
             }
     ) {
         if (vertical) {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(settings.readerPageGap.dp)
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            do {
+                                val event = awaitPointerEvent()
+                                val zoom = event.calculateZoom()
+                                val pan = event.calculatePan()
+                                if (event.changes.size > 1 || verticalScale > 1.01f) {
+                                    val next = (verticalScale * zoom).coerceIn(1f, 3.2f)
+                                    verticalScale = next
+                                    if (next > 1.01f) {
+                                        val maxPanX = (size.width * (next - 1f)) / 2f
+                                        verticalOffsetX = (verticalOffsetX + pan.x).coerceIn(-maxPanX, maxPanX)
+                                        if (event.changes.size > 1) {
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                    } else {
+                                        verticalOffsetX = 0f
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }
+                    .graphicsLayer(
+                        scaleX = verticalScale,
+                        scaleY = verticalScale,
+                        translationX = verticalOffsetX
+                    )
             ) {
-                items(verticalItems.size, key = { idx -> verticalItems[idx].key }) { idx ->
-                    when (val item = verticalItems[idx]) {
-                        is VerticalItem.Divider -> {
-                            Box(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .background(Night)
-                                    .padding(horizontal = 20.dp, vertical = 18.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    "— ${item.chapter.title} —",
-                                    fontFamily = SilkscreenFamily,
-                                    fontSize = 9.sp,
-                                    color = Lilac,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(settings.readerPageGap.dp)
+                ) {
+                    items(verticalItems.size, key = { idx -> verticalItems[idx].key }) { idx ->
+                        when (val item = verticalItems[idx]) {
+                            is VerticalItem.Divider -> {
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .background(Night)
+                                        .padding(horizontal = 20.dp, vertical = 18.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "— ${item.chapter.title} —",
+                                        fontFamily = SilkscreenFamily,
+                                        fontSize = 9.sp,
+                                        color = Lilac,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            is VerticalItem.PageItem -> {
+                                VerticalPage(
+                                    src = item.src,
+                                    fallbackSrc = item.fallbackSrc,
+                                    filter = settings.readerColorFilter,
+                                    contentScale = if (settings.readerCropBorders) ContentScale.Crop else ContentScale.FillWidth,
+                                    doubleTapZoom = settings.readerDoubleTapZoom,
+                                    onDoubleTap = {
+                                        if (verticalScale > 1.05f) {
+                                            verticalScale = 1f
+                                            verticalOffsetX = 0f
+                                        } else {
+                                            verticalScale = 2f
+                                        }
+                                    },
+                                    onTap = { chrome = !chrome }
                                 )
                             }
                         }
-                        is VerticalItem.PageItem -> {
-                            VerticalPage(
-                                src = item.src,
-                                fallbackSrc = item.fallbackSrc,
-                                filter = settings.readerColorFilter,
-                                contentScale = if (settings.readerCropBorders) ContentScale.Crop else ContentScale.FillWidth
-                            ) { chrome = !chrome }
-                        }
                     }
-                }
-                if (loadingNextChapter) {
-                    item(key = "loading_next") {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 20.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            CircularProgressIndicator(
-                                color = PinkHot,
-                                trackColor = Lilac.copy(alpha = 0.25f),
-                                strokeWidth = 2.5.dp,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                "loading ${upcomingChapter?.title ?: "next chapter"}...",
-                                fontFamily = SilkscreenFamily,
-                                fontSize = 8.sp,
-                                color = Lilac
-                            )
+                    if (loadingNextChapter) {
+                        item(key = "loading_next") {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 14.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                KizunaLoadingMascot(size = 54.dp)
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    "loading ${upcomingChapter?.title ?: "next chapter"}...",
+                                    fontFamily = SilkscreenFamily,
+                                    fontSize = 8.sp,
+                                    color = Lilac
+                                )
+                            }
                         }
-                    }
-                } else if (nextChapterError != null && upcomingChapter != null) {
-                    item(key = "error_next") {
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(20.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            PixelButton("retry ${upcomingChapter.title}", accent = Mist) {
-                                nextChapterError = null
+                    } else if (nextChapterError != null && upcomingChapter != null) {
+                        item(key = "error_next") {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(20.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                PixelButton("retry ${upcomingChapter.title}", accent = Mist) {
+                                    nextChapterError = null
+                                }
                             }
                         }
                     }
@@ -585,21 +688,41 @@ private fun ReaderBody(
                 pageSpacing = settings.readerPageGap.dp,
                 modifier = Modifier.fillMaxSize()
             ) { index ->
-                ZoomablePage(
-                    src = firstChapterPages[index],
-                    fallbackSrc = pages.getOrNull(index) ?: firstChapterPages[index],
-                    filter = settings.readerColorFilter,
-                    contentScale = if (settings.readerCropBorders) ContentScale.Crop else ContentScale.Fit,
-                    doubleTapZoom = settings.readerDoubleTapZoom,
-                    tapZones = settings.readerTapZones,
-                    onTapLeft = {
-                        if (settings.readingDirection == "rtl") nextPage() else previousPage()
-                    },
-                    onTapRight = {
-                        if (settings.readingDirection == "rtl") previousPage() else nextPage()
-                    },
-                    onTapCenter = { chrome = !chrome }
-                )
+                if (index >= firstChapterPages.size) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(background),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            KizunaLoadingMascot(size = 92.dp, showBar = true)
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "opening ${nextChapterInPaged?.title ?: "next chapter"}...",
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 9.sp,
+                                color = Lilac
+                            )
+                        }
+                    }
+                } else {
+                    ZoomablePage(
+                        src = firstChapterPages[index],
+                        fallbackSrc = pages.getOrNull(index) ?: firstChapterPages[index],
+                        filter = settings.readerColorFilter,
+                        contentScale = if (settings.readerCropBorders) ContentScale.Crop else ContentScale.Fit,
+                        doubleTapZoom = settings.readerDoubleTapZoom,
+                        tapZones = settings.readerTapZones,
+                        onTapLeft = {
+                            if (settings.readingDirection == "rtl") nextPage() else previousPage()
+                        },
+                        onTapRight = {
+                            if (settings.readingDirection == "rtl") previousPage() else nextPage()
+                        },
+                        onTapCenter = { chrome = !chrome }
+                    )
+                }
             }
         }
 
@@ -634,7 +757,7 @@ private fun ReaderBody(
                     contentDescription = "Back",
                     accent = Mist,
                     onClick = {
-                        onProgress(activeChapter.id, currentPage)
+                        onProgress(activeChapter.id, currentPage, activePageCount, currentPage >= activePageCount - 1)
                         onBack()
                     }
                 )
@@ -657,6 +780,13 @@ private fun ReaderBody(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                IconButtonPixel(
+                    icon = Icons.Default.FormatListBulleted,
+                    contentDescription = "Chapters",
+                    accent = Mist,
+                    onClick = { showChapterPicker = true }
+                )
+                Spacer(Modifier.width(6.dp))
                 IconButtonPixel(
                     icon = if (vertical) Icons.Default.ViewCarousel else Icons.Default.ViewAgenda,
                     contentDescription = "Toggle reading mode",
@@ -767,6 +897,82 @@ private fun ReaderBody(
                         accent = LocalAccent.current,
                         onClick = { nextPage() }
                     )
+                }
+            }
+        }
+    }
+
+    if (showChapterPicker) {
+        val palette = LocalKizunaPalette.current
+        Dialog(
+            onDismissRequest = { showChapterPicker = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                WindowCard(
+                    title = "chapters",
+                    badge = "${readingChapters.size}",
+                    modifier = Modifier
+                        .widthIn(max = 420.dp)
+                        .fillMaxWidth()
+                ) {
+                    LazyColumn(
+                        modifier = Modifier.heightIn(max = 420.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(readingChapters, key = { it.id }) { ch ->
+                            val isCurrent = ch.id == activeChapter.id
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .alpha(if (ch.read && !isCurrent) 0.52f else 1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isCurrent) LocalAccent.current.copy(alpha = 0.25f) else palette.cardBgDim)
+                                    .border(
+                                        if (isCurrent) 2.5.dp else 1.5.dp,
+                                        if (isCurrent) PinkHot else palette.border,
+                                        RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable {
+                                        showChapterPicker = false
+                                        if (ch.id != activeChapter.id) {
+                                            onProgress(activeChapter.id, currentPage, activePageCount, currentPage >= activePageCount - 1)
+                                            onOpenReader(manga.id, ch.id)
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    ch.title,
+                                    fontFamily = QuicksandFamily,
+                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 13.sp,
+                                    color = palette.cardText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isCurrent) {
+                                    Text(
+                                        "now",
+                                        fontFamily = SilkscreenFamily,
+                                        fontSize = 7.sp,
+                                        color = PinkHot
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    PixelButton("close", accent = Mist, modifier = Modifier.fillMaxWidth()) {
+                        showChapterPicker = false
+                    }
                 }
             }
         }
@@ -899,12 +1105,7 @@ private fun ZoomablePage(
                 modifier = Modifier.fillMaxSize()
             )
             if (loading) {
-                CircularProgressIndicator(
-                    color = PinkHot,
-                    trackColor = Lilac.copy(alpha = 0.25f),
-                    strokeWidth = 3.dp,
-                    modifier = Modifier.size(28.dp)
-                )
+                KizunaLoadingMascot(size = 76.dp, showBar = true)
             }
             if (failed) {
                 PageRetry { attempt++ }
@@ -919,6 +1120,8 @@ private fun VerticalPage(
     fallbackSrc: String,
     filter: String,
     contentScale: ContentScale,
+    doubleTapZoom: Boolean = true,
+    onDoubleTap: () -> Unit = {},
     onTap: () -> Unit
 ) {
     val context = LocalContext.current
@@ -965,7 +1168,12 @@ private fun VerticalPage(
     Box(
         Modifier
             .fillMaxWidth()
-            .pointerInput(Unit) { detectTapGestures { onTap() } },
+            .pointerInput(doubleTapZoom) {
+                detectTapGestures(
+                    onTap = { onTap() },
+                    onDoubleTap = if (doubleTapZoom) { { onDoubleTap() } } else null
+                )
+            },
         contentAlignment = Alignment.Center
     ) {
         AsyncImage(
@@ -997,12 +1205,7 @@ private fun VerticalPage(
             modifier = imageModifier
         )
         if (loading) {
-            CircularProgressIndicator(
-                color = PinkHot,
-                trackColor = Lilac.copy(alpha = 0.25f),
-                strokeWidth = 3.dp,
-                modifier = Modifier.size(28.dp)
-            )
+            KizunaLoadingMascot(size = 76.dp, showBar = true)
         }
         if (failed) {
             PageRetry { attempt++ }

@@ -94,7 +94,7 @@ class ExtensionIndexTest {
         assertEquals(1, parsed.size)
         assertEquals("https://example.com/repo/legacy-v1.apk", parsed.single().apkUrl)
         assertEquals(42L, parsed.single().versionCode)
-        assertNull(parsed.single().iconUrl)
+        assertEquals("https://example.com/repo/icon/eu.kanade.tachiyomi.extension.en.legacy.png", parsed.single().iconUrl)
     }
 
     @Test

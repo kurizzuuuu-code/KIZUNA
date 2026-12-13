@@ -87,6 +87,7 @@ import com.kurizu.kizuna.ui.theme.InkSoft
 import com.kurizu.kizuna.ui.theme.Lilac
 import com.kurizu.kizuna.ui.theme.Lime
 import com.kurizu.kizuna.ui.theme.LocalAccent
+import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
 import com.kurizu.kizuna.ui.theme.Mist
 import com.kurizu.kizuna.ui.theme.Night
 import com.kurizu.kizuna.ui.theme.Orchid
@@ -149,10 +150,11 @@ fun KizunaBackground(
     } else {
         0.55f
     }
+    val palette = LocalKizunaPalette.current
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(InkSoft, Plum, Ink, Night)))
+            .background(Brush.verticalGradient(palette.bgStops))
     ) {
         Canvas(Modifier.fillMaxSize()) {
             val step = 30.dp.toPx()
@@ -245,39 +247,40 @@ fun WindowCard(
     bodyPadding: PaddingValues = PaddingValues(16.dp),
     content: @Composable ColumnScope.() -> Unit
 ) {
+    val palette = LocalKizunaPalette.current
     Box(modifier.padding(bottom = 6.dp)) {
         Box(
             Modifier
                 .matchParentSize()
                 .offset(y = 6.dp)
                 .clip(RoundedCornerShape(18.dp))
-                .background(Ink.copy(alpha = 0.92f))
+                .background(palette.shadow)
         )
         Column(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(18.dp))
-                .background(Paper)
-                .border(3.dp, Ink, RoundedCornerShape(18.dp))
+                .background(palette.cardBg)
+                .border(3.dp, palette.border, RoundedCornerShape(18.dp))
         ) {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .background(Brush.horizontalGradient(listOf(Mist, Lilac)))
+                    .background(Brush.horizontalGradient(listOf(palette.titleBarStart, palette.titleBarEnd)))
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 WinDots()
                 Spacer(Modifier.width(8.dp))
                 if (titleIcon != null) {
-                    Icon(titleIcon, null, tint = Ink, modifier = Modifier.size(14.dp))
+                    Icon(titleIcon, null, tint = palette.cardText, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))
                 }
                 Text(
                     text = title,
                     fontFamily = SilkscreenFamily,
                     fontSize = 9.sp,
-                    color = Ink,
+                    color = palette.cardText,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
@@ -292,7 +295,7 @@ fun WindowCard(
                         modifier = Modifier
                             .clip(RoundedCornerShape(5.dp))
                             .background(Pink)
-                            .border(1.5.dp, Ink, RoundedCornerShape(5.dp))
+                            .border(1.5.dp, palette.border, RoundedCornerShape(5.dp))
                             .padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
@@ -301,7 +304,7 @@ fun WindowCard(
                 Modifier
                     .fillMaxWidth()
                     .height(3.dp)
-                    .background(Ink)
+                    .background(palette.border)
             )
             Column(Modifier.padding(bodyPadding), content = content)
         }
@@ -399,16 +402,17 @@ fun KizunaChip(
     accent: Color = LocalAccent.current,
     onClick: () -> Unit
 ) {
+    val palette = LocalKizunaPalette.current
     Text(
         text = text,
         fontFamily = SilkscreenFamily,
         fontSize = 8.sp,
-        color = Ink,
+        color = if (selected) Ink else palette.chipText,
         maxLines = 1,
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) accent else Paper)
-            .border(2.dp, Ink, RoundedCornerShape(8.dp))
+            .background(if (selected) accent else palette.chipBg)
+            .border(2.dp, palette.border, RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 7.dp)
     )
@@ -733,26 +737,27 @@ fun EmptyState(
     modifier: Modifier = Modifier,
     action: (@Composable () -> Unit)? = null
 ) {
+    val palette = LocalKizunaPalette.current
     WindowCard(title = "empty.dir", modifier = modifier) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
             Box(
                 Modifier
                     .size(76.dp)
                     .clip(RoundedCornerShape(18.dp))
-                    .background(Mist)
-                    .border(3.dp, Ink, RoundedCornerShape(18.dp)),
+                    .background(palette.titleBarStart)
+                    .border(3.dp, palette.border, RoundedCornerShape(18.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                Text(":3", fontFamily = GaeguFamily, fontSize = 30.sp, color = Ink)
+                Text(":3", fontFamily = GaeguFamily, fontSize = 30.sp, color = palette.cardText)
             }
             Spacer(Modifier.height(12.dp))
-            Text(title, fontFamily = ChangoFamily, fontSize = 22.sp, color = Ink, textAlign = TextAlign.Center)
+            Text(title, fontFamily = ChangoFamily, fontSize = 22.sp, color = palette.cardText, textAlign = TextAlign.Center)
             Spacer(Modifier.height(6.dp))
             Text(
                 body,
                 fontFamily = QuicksandFamily,
                 fontSize = 13.sp,
-                color = InkSoft,
+                color = palette.cardTextSoft,
                 textAlign = TextAlign.Center,
                 lineHeight = 18.sp
             )
@@ -765,7 +770,29 @@ fun EmptyState(
 }
 
 @Composable
+fun KizunaLoadingMascot(
+    size: Dp = 110.dp,
+    showBar: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val request = remember(context) {
+        ImageRequest.Builder(context)
+            .data("file:///android_asset/loading_mascot.gif")
+            .crossfade(false)
+            .build()
+    }
+    AsyncImage(
+        model = request,
+        contentDescription = "Loading",
+        contentScale = ContentScale.Fit,
+        modifier = modifier.size(size)
+    )
+}
+
+@Composable
 fun LoadingOverlay(message: String, modifier: Modifier = Modifier) {
+    val palette = LocalKizunaPalette.current
     Box(
         modifier
             .fillMaxSize()
@@ -777,19 +804,18 @@ fun LoadingOverlay(message: String, modifier: Modifier = Modifier) {
             modifier = Modifier.widthIn(max = 310.dp).padding(horizontal = 24.dp),
             badge = "please wait"
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(
-                    color = PinkHot,
-                    trackColor = Lilac,
-                    modifier = Modifier.size(28.dp),
-                    strokeWidth = 3.dp
-                )
-                Spacer(Modifier.width(12.dp))
+            Column(
+                Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                KizunaLoadingMascot(size = 116.dp)
+                Spacer(Modifier.height(6.dp))
                 Text(
                     message,
                     fontFamily = QuicksandFamily,
                     fontSize = 13.sp,
-                    color = Ink,
+                    color = palette.cardText,
+                    textAlign = TextAlign.Center,
                     lineHeight = 17.sp
                 )
             }
@@ -816,13 +842,14 @@ fun KizunaTaskbar(
     onNavigate: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalKizunaPalette.current
     val shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(Brush.verticalGradient(listOf(Grape, Plum)))
-            .border(3.dp, Ink, shape)
+            .background(Brush.verticalGradient(palette.taskbarStops))
+            .border(3.dp, palette.border, shape)
             .navigationBarsPadding()
             .padding(horizontal = 8.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp)

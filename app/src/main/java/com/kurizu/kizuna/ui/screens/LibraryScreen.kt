@@ -40,9 +40,11 @@ import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +80,7 @@ import com.kurizu.kizuna.ui.theme.Ink
 import com.kurizu.kizuna.ui.theme.InkSoft
 import com.kurizu.kizuna.ui.theme.Lilac
 import com.kurizu.kizuna.ui.theme.LocalAccent
+import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
 import com.kurizu.kizuna.ui.theme.Mist
 import com.kurizu.kizuna.ui.theme.Paper
 import com.kurizu.kizuna.ui.theme.Pink
@@ -85,9 +88,12 @@ import com.kurizu.kizuna.ui.theme.PinkHot
 import com.kurizu.kizuna.ui.theme.QuicksandFamily
 import com.kurizu.kizuna.ui.theme.SilkscreenFamily
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(
     state: PersistedState,
+    refreshing: Boolean = false,
+    onRefresh: () -> Unit = {},
     onOpenManga: (String) -> Unit,
     onOpenReader: (String, String) -> Unit,
     onBrowse: () -> Unit,
@@ -157,164 +163,177 @@ fun LibraryScreen(
         else -> GridCells.Adaptive(minSize = 138.dp)
     }
 
-    LazyVerticalGrid(
-        columns = columns,
-        modifier = Modifier
+    Column(
+        Modifier
             .fillMaxSize()
-            .statusBarsPadding(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 26.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .statusBarsPadding()
     ) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Column {
-                Box {
-                    KizunaTopBar(
-                        onSearch = { searchOpen = !searchOpen },
-                        onAdd = { menuOpen = true }
-                    )
-                    Box(
-                        Modifier.fillMaxWidth(),
-                        contentAlignment = Alignment.TopEnd
-                    ) {
-                        DropdownMenu(
-                            expanded = menuOpen,
-                            onDismissRequest = { menuOpen = false }
-                        ) {
-                            ShelfMenuItem(Icons.Default.InsertDriveFile, "import a cbz file") {
-                                menuOpen = false
-                                onImportCbz()
-                            }
-                            ShelfMenuItem(Icons.Default.FolderOpen, "import a folder") {
-                                menuOpen = false
-                                onImportFolder()
-                            }
-                            ShelfMenuItem(Icons.Default.Explore, "browse sources") {
-                                menuOpen = false
-                                onBrowse()
-                            }
-                        }
-                    }
-                }
-                if (selectionMode) {
-                    Spacer(Modifier.height(8.dp))
-                    val selectedDownloadedChapters = remember(library, activeSelected) {
-                        library
-                            .filter { it.id in activeSelected && (it.source == "mangadex" || it.source.startsWith("ext:")) }
-                            .sumOf { m -> m.chapters.count { it.pages.isNotEmpty() } }
-                    }
-                    val allVisibleSelected = visible.isNotEmpty() && visible.all { it.id in activeSelected }
-                    WindowCard(
-                        title = "shelf.select",
-                        badge = "${activeSelected.size} selected",
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                "${activeSelected.size} title${if (activeSelected.size == 1) "" else "s"} · $selectedDownloadedChapters dl ch",
-                                fontFamily = SilkscreenFamily,
-                                fontSize = 8.sp,
-                                color = Ink,
-                                modifier = Modifier.weight(1f)
-                            )
-                            IconButtonPixel(
-                                icon = Icons.Default.SelectAll,
-                                contentDescription = if (allVisibleSelected) "Deselect all" else "Select all",
-                                accent = if (allVisibleSelected) LocalAccent.current else Mist,
-                                size = 32.dp,
-                                onClick = {
-                                    selectedIds = if (allVisibleSelected) emptySet() else visible.map { it.id }.toSet()
-                                }
-                            )
-                            IconButtonPixel(
-                                icon = Icons.Default.Close,
-                                contentDescription = "Cancel selection",
-                                accent = Mist,
-                                size = 32.dp,
-                                onClick = { selectedIds = emptySet() }
-                            )
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            PixelButton(
-                                text = "delete chapters",
-                                icon = Icons.Default.DeleteSweep,
-                                accent = Mist,
-                                enabled = selectedDownloadedChapters > 0,
-                                modifier = Modifier.weight(1f),
-                                onClick = { confirmAction = "chapters" }
-                            )
-                            PixelButton(
-                                text = "delete manga",
-                                icon = Icons.Default.Delete,
-                                accent = PinkHot,
-                                modifier = Modifier.weight(1f),
-                                onClick = { confirmAction = "manga" }
-                            )
-                        }
-                    }
-                }
-                if (searchOpen) {
-                    Spacer(Modifier.height(10.dp))
-                    PixelTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        placeholder = "search your shelf...",
-                        leadingIcon = Icons.Default.Search,
-                        trailing = {
-                            if (query.isNotEmpty()) {
-                                Icon(
-                                    Icons.Default.Close,
-                                    "Clear search",
-                                    tint = InkSoft,
-                                    modifier = Modifier
-                                        .size(18.dp)
-                                        .clickable { query = "" }
-                                )
-                            }
-                        }
-                    )
-                }
-                Spacer(Modifier.height(12.dp))
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+        Column(Modifier.padding(horizontal = 16.dp)) {
+            Box {
+                KizunaTopBar(
+                    onSearch = { searchOpen = !searchOpen },
+                    onAdd = { menuOpen = true }
+                )
+                Box(
+                    Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.TopEnd
                 ) {
-                    listOf(
-                        "all" to "all",
-                        "reading" to "reading",
-                        "unread" to "unread",
-                        "completed" to "done"
-                    ).forEach { (key, label) ->
-                        KizunaChip(label, selected = filter == key) { filter = key }
+                    DropdownMenu(
+                        expanded = menuOpen,
+                        onDismissRequest = { menuOpen = false }
+                    ) {
+                        ShelfMenuItem(Icons.Default.InsertDriveFile, "import a cbz file") {
+                            menuOpen = false
+                            onImportCbz()
+                        }
+                        ShelfMenuItem(Icons.Default.FolderOpen, "import a folder") {
+                            menuOpen = false
+                            onImportFolder()
+                        }
+                        ShelfMenuItem(Icons.Default.Explore, "browse sources") {
+                            menuOpen = false
+                            onBrowse()
+                        }
                     }
                 }
-                if (state.categories.isNotEmpty()) {
-                    Spacer(Modifier.height(6.dp))
+            }
+            if (selectionMode) {
+                Spacer(Modifier.height(8.dp))
+                val selectedDownloadedChapters = remember(library, activeSelected) {
+                    library
+                        .filter { it.id in activeSelected && (it.source == "mangadex" || it.source.startsWith("ext:")) }
+                        .sumOf { m -> m.chapters.count { it.pages.isNotEmpty() } }
+                }
+                val allVisibleSelected = visible.isNotEmpty() && visible.all { it.id in activeSelected }
+                WindowCard(
+                    title = "shelf.select",
+                    badge = "${activeSelected.size} selected",
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Row(
-                        Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        KizunaChip("all categories", selected = categoryFilter == null) {
-                            categoryFilter = null
+                        Text(
+                            "${activeSelected.size} title${if (activeSelected.size == 1) "" else "s"} · $selectedDownloadedChapters dl ch",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 8.sp,
+                            color = LocalKizunaPalette.current.cardText,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButtonPixel(
+                            icon = Icons.Default.SelectAll,
+                            contentDescription = if (allVisibleSelected) "Deselect all" else "Select all",
+                            accent = if (allVisibleSelected) LocalAccent.current else Mist,
+                            size = 32.dp,
+                            onClick = {
+                                selectedIds = if (allVisibleSelected) emptySet() else visible.map { it.id }.toSet()
+                            }
+                        )
+                        IconButtonPixel(
+                            icon = Icons.Default.Close,
+                            contentDescription = "Cancel selection",
+                            accent = Mist,
+                            size = 32.dp,
+                            onClick = { selectedIds = emptySet() }
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        PixelButton(
+                            text = "delete chapters",
+                            icon = Icons.Default.DeleteSweep,
+                            accent = Mist,
+                            enabled = selectedDownloadedChapters > 0,
+                            modifier = Modifier.weight(1f),
+                            onClick = { confirmAction = "chapters" }
+                        )
+                        PixelButton(
+                            text = "delete manga",
+                            icon = Icons.Default.Delete,
+                            accent = PinkHot,
+                            modifier = Modifier.weight(1f),
+                            onClick = { confirmAction = "manga" }
+                        )
+                    }
+                }
+            }
+            if (searchOpen) {
+                Spacer(Modifier.height(8.dp))
+                PixelTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = "search your shelf...",
+                    leadingIcon = Icons.Default.Search,
+                    trailing = {
+                        if (query.isNotEmpty()) {
+                            Icon(
+                                Icons.Default.Close,
+                                "Clear search",
+                                tint = InkSoft,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clickable { query = "" }
+                            )
                         }
-                        state.categories.forEach { category ->
-                            KizunaChip(category.name, selected = categoryFilter == category.id) {
-                                categoryFilter = if (categoryFilter == category.id) null else category.id
+                    }
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+
+        PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = onRefresh,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            LazyVerticalGrid(
+                columns = columns,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 26.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column {
+                        Row(
+                            Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                "all" to "all",
+                                "reading" to "reading",
+                                "unread" to "unread",
+                                "completed" to "done"
+                            ).forEach { (key, label) ->
+                                KizunaChip(label, selected = filter == key) { filter = key }
                             }
                         }
+                        if (state.categories.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                KizunaChip("all categories", selected = categoryFilter == null) {
+                                    categoryFilter = null
+                                }
+                                state.categories.forEach { category ->
+                                    KizunaChip(category.name, selected = categoryFilter == category.id) {
+                                        categoryFilter = if (categoryFilter == category.id) null else category.id
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
                     }
                 }
-                Spacer(Modifier.height(10.dp))
-            }
-        }
 
         if (resume != null && resumeChapter != null && query.isBlank() && filter == "all" &&
             categoryFilter == null && settings.showContinueReading
@@ -397,29 +416,32 @@ fun LibraryScreen(
             }
         }
 
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(top = 14.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Sticker("♡ made by kurizu · local first", rotate = -2f)
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(top = 14.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Sticker("♡ made by kurizu · local first", rotate = -2f)
+                    }
+                }
             }
         }
     }
 
     if (confirmAction != null && activeSelected.isNotEmpty()) {
+        val palette = LocalKizunaPalette.current
         val deletingManga = confirmAction == "manga"
         AlertDialog(
             onDismissRequest = { confirmAction = null },
-            containerColor = Paper,
+            containerColor = palette.cardBg,
             title = {
                 Text(
                     if (deletingManga) "delete ${activeSelected.size} manga?" else "delete downloaded chapters?",
                     fontFamily = ChangoFamily,
                     fontSize = 20.sp,
-                    color = Ink
+                    color = palette.cardText
                 )
             },
             text = {
@@ -431,7 +453,7 @@ fun LibraryScreen(
                     },
                     fontFamily = QuicksandFamily,
                     fontSize = 13.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
             },
             confirmButton = {
@@ -451,7 +473,7 @@ fun LibraryScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmAction = null }) {
-                    Text("cancel", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = InkSoft)
+                    Text("cancel", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = palette.cardTextSoft)
                 }
             }
         )
@@ -488,22 +510,23 @@ private fun LibraryListRow(
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
+    val palette = LocalKizunaPalette.current
     Box(modifier.fillMaxWidth()) {
         Box(
             Modifier
                 .matchParentSize()
                 .padding(top = 4.dp)
                 .clip(RoundedCornerShape(12.dp))
-                .background(Ink.copy(alpha = 0.9f))
+                .background(palette.shadow)
         )
         Row(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
-                .background(if (selected) Pink.copy(alpha = 0.25f) else Paper)
+                .background(if (selected) Pink.copy(alpha = 0.25f) else palette.cardBg)
                 .border(
                     if (selected) 3.dp else 2.5.dp,
-                    if (selected) PinkHot else Ink,
+                    if (selected) PinkHot else palette.border,
                     RoundedCornerShape(12.dp)
                 )
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick)
@@ -516,7 +539,7 @@ private fun LibraryListRow(
                         .size(24.dp)
                         .clip(RoundedCornerShape(7.dp))
                         .background(if (selected) PinkHot else Mist)
-                        .border(2.dp, Ink, RoundedCornerShape(7.dp)),
+                        .border(2.dp, palette.border, RoundedCornerShape(7.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     if (selected) {
@@ -529,7 +552,7 @@ private fun LibraryListRow(
                 Modifier
                     .size(54.dp, 76.dp)
                     .clip(RoundedCornerShape(9.dp))
-                    .border(2.dp, Ink, RoundedCornerShape(9.dp))
+                    .border(2.dp, palette.border, RoundedCornerShape(9.dp))
             ) {
                 CoverArt(manga.cover, Modifier.fillMaxSize(), manga.title)
             }
@@ -540,7 +563,7 @@ private fun LibraryListRow(
                     fontFamily = QuicksandFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
-                    color = Ink,
+                    color = palette.cardText,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -552,7 +575,7 @@ private fun LibraryListRow(
                     ).joinToString(" · "),
                     fontFamily = SilkscreenFamily,
                     fontSize = 7.sp,
-                    color = InkSoft,
+                    color = palette.cardTextSoft,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -563,7 +586,7 @@ private fun LibraryListRow(
                     "${manga.readCount}/${manga.chapters.size} chapters · ${manga.unreadCount} unread",
                     fontFamily = SilkscreenFamily,
                     fontSize = 7.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
             }
             if (manga.unreadCount > 0) {
@@ -590,6 +613,7 @@ private fun ContinueCard(
     chapter: Chapter,
     onResume: () -> Unit
 ) {
+    val palette = LocalKizunaPalette.current
     WindowCard(
         title = "continue.exe",
         badge = relativeTime(manga.lastReadAt),
@@ -601,7 +625,7 @@ private fun ContinueCard(
                 Modifier
                     .size(56.dp, 78.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .border(2.5.dp, Ink, RoundedCornerShape(10.dp))
+                    .border(2.5.dp, palette.border, RoundedCornerShape(10.dp))
             ) {
                 CoverArt(manga.cover, Modifier.fillMaxSize(), manga.title)
             }
@@ -612,7 +636,7 @@ private fun ContinueCard(
                     fontFamily = QuicksandFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp,
-                    color = Ink,
+                    color = palette.cardText,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -621,7 +645,7 @@ private fun ContinueCard(
                     chapter.title,
                     fontFamily = SilkscreenFamily,
                     fontSize = 8.sp,
-                    color = InkSoft,
+                    color = palette.cardTextSoft,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -632,7 +656,7 @@ private fun ContinueCard(
                     "${chapter.pageCount} pages · ${manga.readCount}/${manga.chapters.size} chapters done",
                     fontFamily = SilkscreenFamily,
                     fontSize = 7.sp,
-                    color = InkSoft,
+                    color = palette.cardTextSoft,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

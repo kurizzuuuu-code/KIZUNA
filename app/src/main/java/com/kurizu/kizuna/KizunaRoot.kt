@@ -16,7 +16,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -27,15 +29,20 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -55,7 +62,9 @@ import com.kurizu.kizuna.ui.screens.LibraryScreen
 import com.kurizu.kizuna.ui.screens.MoreScreen
 import com.kurizu.kizuna.ui.screens.ReaderScreen
 import com.kurizu.kizuna.ui.screens.UpdatesScreen
+import com.kurizu.kizuna.ui.screens.WebViewScreen
 import com.kurizu.kizuna.ui.theme.Ink
+import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
 import com.kurizu.kizuna.ui.theme.Paper
 import com.kurizu.kizuna.ui.theme.PinkHot
 import com.kurizu.kizuna.ui.theme.QuicksandFamily
@@ -71,6 +80,7 @@ private val mainRoutes = setOf("library", "updates", "downloads", "history", "br
 fun KizunaRoot(vm: KizunaViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
+    val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val storage by vm.storage.collectAsStateWithLifecycle()
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
@@ -81,6 +91,14 @@ fun KizunaRoot(vm: KizunaViewModel) {
 
     var toast by remember { mutableStateOf<String?>(null) }
     var showExitDialog by remember { mutableStateOf(false) }
+    var showLaunchSplash by rememberSaveable { mutableStateOf(true) }
+
+    LaunchedEffect(showLaunchSplash) {
+        if (showLaunchSplash) {
+            delay(1500)
+            showLaunchSplash = false
+        }
+    }
 
     LaunchedEffect(Unit) {
         vm.message.collect { toast = it }
@@ -122,6 +140,12 @@ fun KizunaRoot(vm: KizunaViewModel) {
     fun openReader(mangaId: String, chapterId: String) =
         nav.navigate("reader/$mangaId/$chapterId")
 
+    fun openWebView(url: String, title: String = "webview") {
+        val encUrl = android.net.Uri.encode(url)
+        val encTitle = android.net.Uri.encode(title)
+        nav.navigate("webview?url=$encUrl&title=$encTitle")
+    }
+
     Box(Modifier.fillMaxSize()) {
         KizunaBackground(animate = !state.settings.reduceMotion) {
             Column(Modifier.fillMaxSize()) {
@@ -134,6 +158,8 @@ fun KizunaRoot(vm: KizunaViewModel) {
                         composable("library") {
                             LibraryScreen(
                                 state = state,
+                                refreshing = refreshing,
+                                onRefresh = { vm.refreshAllRemote() },
                                 onOpenManga = ::openManga,
                                 onOpenReader = ::openReader,
                                 onBrowse = { goTab("browse") },
@@ -179,7 +205,11 @@ fun KizunaRoot(vm: KizunaViewModel) {
                             )
                         }
                         composable("browse") {
-                            BrowseScreen(vm = vm, onOpenManga = ::openManga)
+                            BrowseScreen(
+                                vm = vm,
+                                onOpenManga = ::openManga,
+                                onOpenWebView = ::openWebView
+                            )
                         }
                         composable("more") {
                             MoreScreen(
@@ -210,7 +240,25 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                 mangaId = backEntry.arguments?.getString("mangaId").orEmpty(),
                                 onBack = { nav.popBackStack() },
                                 onOpenReader = ::openReader,
+                                onSearchTag = { tag ->
+                                    vm.searchTagAcrossSources(tag)
+                                    goTab("browse")
+                                },
+                                onOpenWebView = ::openWebView,
                                 vm = vm
+                            )
+                        }
+                        composable(
+                            "webview?url={url}&title={title}",
+                            arguments = listOf(
+                                navArgument("url") { type = NavType.StringType; defaultValue = "" },
+                                navArgument("title") { type = NavType.StringType; defaultValue = "webview" }
+                            )
+                        ) { backEntry ->
+                            WebViewScreen(
+                                url = backEntry.arguments?.getString("url").orEmpty(),
+                                title = backEntry.arguments?.getString("title").orEmpty(),
+                                onBack = { nav.popBackStack() }
                             )
                         }
                         composable(
@@ -263,11 +311,12 @@ fun KizunaRoot(vm: KizunaViewModel) {
                     bottom = if (showTaskbar) 92.dp else 28.dp
                 )
         ) {
+            val palette = LocalKizunaPalette.current
             Row(
                 Modifier
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Paper)
-                    .border(2.5.dp, Ink, RoundedCornerShape(12.dp))
+                    .background(palette.cardBg)
+                    .border(2.5.dp, palette.border, RoundedCornerShape(12.dp))
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -278,7 +327,7 @@ fun KizunaRoot(vm: KizunaViewModel) {
                     fontFamily = QuicksandFamily,
                     fontWeight = FontWeight.Medium,
                     fontSize = 13.sp,
-                    color = Ink
+                    color = palette.cardText
                 )
             }
         }
@@ -286,18 +335,76 @@ fun KizunaRoot(vm: KizunaViewModel) {
         if (busy != null) {
             LoadingOverlay(message = busy.orEmpty())
         }
+
+        AnimatedVisibility(
+            visible = showLaunchSplash,
+            enter = androidx.compose.animation.EnterTransition.None,
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            val splashReq = remember(context) {
+                ImageRequest.Builder(context)
+                    .data("file:///android_asset/splash_mascot.gif")
+                    .crossfade(false)
+                    .build()
+            }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Ink),
+                contentAlignment = Alignment.Center
+            ) {
+                AsyncImage(
+                    model = splashReq,
+                    contentDescription = "Kizuna",
+                    placeholder = painterResource(R.drawable.splash_mascot_frame0),
+                    error = painterResource(R.drawable.splash_mascot_frame0),
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.size(190.dp)
+                )
+                Column(
+                    Modifier
+                        .align(Alignment.Center)
+                        .padding(top = 250.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "kizuna",
+                            fontFamily = com.kurizu.kizuna.ui.theme.ChangoFamily,
+                            fontSize = 36.sp,
+                            color = Paper
+                        )
+                        Text(
+                            ".",
+                            fontFamily = com.kurizu.kizuna.ui.theme.ChangoFamily,
+                            fontSize = 36.sp,
+                            color = PinkHot
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "manga, but make it yours",
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 8.sp,
+                        color = com.kurizu.kizuna.ui.theme.Lilac
+                    )
+                }
+            }
+        }
     }
 
     if (showExitDialog) {
+        val palette = LocalKizunaPalette.current
         AlertDialog(
             onDismissRequest = { showExitDialog = false },
-            containerColor = Paper,
+            containerColor = palette.cardBg,
             title = {
                 Text(
                     "leave kizuna?",
                     fontFamily = com.kurizu.kizuna.ui.theme.ChangoFamily,
                     fontSize = 22.sp,
-                    color = Ink
+                    color = palette.cardText
                 )
             },
             text = {
@@ -305,7 +412,7 @@ fun KizunaRoot(vm: KizunaViewModel) {
                     "Your shelf and reading progress are already saved.",
                     fontFamily = QuicksandFamily,
                     fontSize = 13.sp,
-                    color = com.kurizu.kizuna.ui.theme.InkSoft
+                    color = palette.cardTextSoft
                 )
             },
             confirmButton = {
@@ -318,7 +425,7 @@ fun KizunaRoot(vm: KizunaViewModel) {
             },
             dismissButton = {
                 TextButton(onClick = { showExitDialog = false }) {
-                    Text("stay", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = com.kurizu.kizuna.ui.theme.InkSoft)
+                    Text("stay", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = palette.cardTextSoft)
                 }
             }
         )

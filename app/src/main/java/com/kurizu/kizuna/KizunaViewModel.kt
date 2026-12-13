@@ -8,6 +8,7 @@ import com.kurizu.kizuna.data.Chapter
 import com.kurizu.kizuna.data.ExtensionManager
 import com.kurizu.kizuna.data.ImageHeaders
 import com.kurizu.kizuna.data.KizunaRepository
+import com.kurizu.kizuna.data.LibraryUpdateWorker
 import com.kurizu.kizuna.data.Manga
 import com.kurizu.kizuna.data.MangaDexApi
 import eu.kanade.tachiyomi.source.Source
@@ -43,8 +44,19 @@ data class BrowseUiState(
     val error: String? = null,
     val items: List<RemoteManga> = emptyList(),
     val query: String = "",
+    val sort: String = "popular",
+    val tag: String? = null,
     val offset: Int = 0,
     val endReached: Boolean = false
+)
+
+data class RemotePreviewInfo(
+    val chapterCount: Int? = null,
+    val latestChapter: String? = null,
+    val description: String? = null,
+    val author: String? = null,
+    val loading: Boolean = true,
+    val error: Boolean = false
 )
 
 data class SourceSearchResult(
@@ -112,6 +124,9 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     private val _busy = MutableStateFlow<String?>(null)
     val busy = _busy.asStateFlow()
 
+    private val _refreshing = MutableStateFlow(false)
+    val refreshing = _refreshing.asStateFlow()
+
     private val _downloads = MutableStateFlow<DownloadProgress?>(null)
     val downloads = _downloads.asStateFlow()
     private val downloadLock = Any()
@@ -131,6 +146,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     private val _globalSearch = MutableStateFlow(GlobalSearchState())
     val globalSearch = _globalSearch.asStateFlow()
     private var globalSearchJob: Job? = null
+    private val remotePreviewCache = java.util.concurrent.ConcurrentHashMap<String, RemotePreviewInfo>()
 
     private val _storage = MutableStateFlow(0L)
     val storage = _storage.asStateFlow()
@@ -157,8 +173,31 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             refreshStorage()
             extensionManager.reloadInstalled()
             registerLibraryCoverHeaders()
+            LibraryUpdateWorker.schedule(getApplication(), state.value.settings)
             maybeAutoUpdate()
         }
+    }
+
+    fun webUrlForManga(manga: Manga): String? {
+        val remote = manga.remoteId?.takeIf { it.isNotBlank() } ?: return null
+        return when {
+            manga.source == "mangadex" -> "https://mangadex.org/title/$remote"
+            manga.source.startsWith("ext:") -> {
+                val sid = manga.source.removePrefix("ext:").toLongOrNull() ?: return null
+                val http = extensionManager.sourceById(sid) as? eu.kanade.tachiyomi.source.online.HttpSource ?: return null
+                absoluteUrl(http.baseUrl, remote)
+            }
+            else -> null
+        }
+    }
+
+    private fun isOnWifi(): Boolean {
+        val cm = getApplication<Application>().getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+            as? android.net.ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
     }
 
     private fun registerLibraryCoverHeaders() {
@@ -308,9 +347,45 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun saveProgress(mangaId: String, chapterId: String, page: Int) {
+    fun saveProgress(
+        mangaId: String,
+        chapterId: String,
+        page: Int,
+        totalPages: Int = 0,
+        markRead: Boolean = false
+    ) {
         viewModelScope.launch {
-            repo.saveProgress(mangaId, chapterId, page, recordHistory = !state.value.settings.incognito)
+            val settings = state.value.settings
+            val finished = markRead || (totalPages > 0 && page >= totalPages - 1)
+            repo.saveProgress(
+                mangaId = mangaId,
+                chapterId = chapterId,
+                page = page,
+                totalPages = totalPages,
+                markRead = markRead,
+                recordHistory = !settings.incognito
+            )
+            if (finished && settings.removeAfterRead) {
+                val manga = state.value.library.firstOrNull { it.id == mangaId }
+                val chapter = manga?.chapters?.firstOrNull { it.id == chapterId }
+                if (manga != null && chapter != null &&
+                    chapter.pages.isNotEmpty() &&
+                    (manga.source == "mangadex" || manga.source.startsWith("ext:"))
+                ) {
+                    withContext(Dispatchers.IO) {
+                        File(getApplication<Application>().filesDir, "library/$mangaId/offline/$chapterId").deleteRecursively()
+                    }
+                    val fresh = state.value.library.firstOrNull { it.id == mangaId } ?: manga
+                    repo.replaceManga(
+                        fresh.copy(
+                            chapters = fresh.chapters.map {
+                                if (it.id == chapterId) it.copy(pages = emptyList()) else it
+                            }
+                        )
+                    )
+                    refreshStorage()
+                }
+            }
         }
     }
 
@@ -323,7 +398,14 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun updateSettings(transform: (Settings) -> Settings) {
-        viewModelScope.launch { repo.setSettings(transform(state.value.settings)) }
+        viewModelScope.launch {
+            val prev = state.value.settings
+            val next = transform(prev)
+            repo.setSettings(next)
+            if (prev.autoUpdateLibrary != next.autoUpdateLibrary || prev.updateInterval != next.updateInterval) {
+                LibraryUpdateWorker.schedule(getApplication(), next)
+            }
+        }
     }
 
     // -------------------------------------------------------------- categories
@@ -423,49 +505,41 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     fun loadPopular(force: Boolean = false) {
         val current = _browse.value
         if (current.loading) return
-        if (!force && current.items.isNotEmpty() && current.query.isBlank()) return
-        viewModelScope.launch {
-            _browse.update {
-                it.copy(
-                    loading = true,
-                    error = null,
-                    query = "",
-                    items = if (force) emptyList() else it.items,
-                    offset = 0,
-                    endReached = false
-                )
-            }
-            runCatching { api.popular(0, state.value.settings.showNsfw) }
-                .onSuccess { raw ->
-                    val items = raw.distinctBy { it.id }
-                    _browse.update {
-                        it.copy(
-                            loading = false,
-                            items = items,
-                            offset = raw.size,
-                            endReached = raw.size < 24
-                        )
-                    }
-                }
-                .onFailure { error ->
-                    _browse.update { it.copy(loading = false, error = friendlyError(error)) }
-                }
-        }
+        if (!force && current.items.isNotEmpty() && current.query.isBlank() && current.sort == "popular" && current.tag == null) return
+        browseRemote(sort = "popular", query = "", tag = null, reset = true)
     }
 
     fun searchRemote(query: String) {
+        val current = _browse.value
+        browseRemote(sort = current.sort, query = query, tag = current.tag, reset = true)
+    }
+
+    fun setRemoteSort(sort: String) {
+        val current = _browse.value
+        browseRemote(sort = sort, query = current.query, tag = current.tag, reset = true)
+    }
+
+    fun toggleRemoteTag(tag: String) {
+        val current = _browse.value
+        val nextTag = if (current.tag.equals(tag, ignoreCase = true)) null else tag
+        browseRemote(sort = current.sort, query = current.query, tag = nextTag, reset = true)
+    }
+
+    private fun browseRemote(sort: String, query: String, tag: String?, reset: Boolean) {
         viewModelScope.launch {
             _browse.update {
                 it.copy(
                     loading = true,
                     error = null,
                     query = query,
-                    items = emptyList(),
+                    sort = sort,
+                    tag = tag,
+                    items = if (reset) emptyList() else it.items,
                     offset = 0,
                     endReached = false
                 )
             }
-            runCatching { api.search(query, 0, state.value.settings.showNsfw) }
+            runCatching { api.browse(sort = sort, query = query, tag = tag, offset = 0, includeNsfw = state.value.settings.showNsfw) }
                 .onSuccess { raw ->
                     val items = raw.distinctBy { it.id }
                     _browse.update {
@@ -489,8 +563,13 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _browse.update { it.copy(loadingMore = true) }
             runCatching {
-                if (current.query.isBlank()) api.popular(current.offset, state.value.settings.showNsfw)
-                else api.search(current.query, current.offset, state.value.settings.showNsfw)
+                api.browse(
+                    sort = current.sort,
+                    query = current.query,
+                    tag = current.tag,
+                    offset = current.offset,
+                    includeNsfw = state.value.settings.showNsfw
+                )
             }.onSuccess { raw ->
                 _browse.update {
                     it.copy(
@@ -532,15 +611,16 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun refreshRemote(mangaId: String) {
+    fun refreshRemote(mangaId: String, showOverlay: Boolean = false) {
         val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return
         if (manga.source.startsWith("ext:")) {
-            refreshExtensionManga(mangaId)
+            refreshExtensionManga(mangaId, showOverlay)
             return
         }
         if (manga.remoteId == null) return
         viewModelScope.launch {
-            _busy.value = "checking for new chapters..."
+            _refreshing.value = true
+            if (showOverlay) _busy.value = "checking for new chapters..."
             try {
                 val newCount = refreshMangaInternal(manga)
                 _message.emit(
@@ -550,22 +630,25 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             } catch (t: Throwable) {
                 _message.emit(friendlyError(t))
             } finally {
-                _busy.value = null
+                _refreshing.value = false
+                if (showOverlay) _busy.value = null
             }
         }
     }
 
-    private fun refreshExtensionManga(mangaId: String) {
+    private fun refreshExtensionManga(mangaId: String, showOverlay: Boolean = false) {
         val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return
         viewModelScope.launch {
-            _busy.value = "checking for new chapters..."
+            _refreshing.value = true
+            if (showOverlay) _busy.value = "checking for new chapters..."
             try {
                 val newCount = refreshExtensionInternal(manga)
                 _message.emit(if (newCount > 0) "Found $newCount new chapter${if (newCount == 1) "" else "s"} ♡" else "You're up to date.")
             } catch (t: Throwable) {
                 _message.emit(friendlyError(t))
             } finally {
-                _busy.value = null
+                _refreshing.value = false
+                if (showOverlay) _busy.value = null
             }
         }
     }
@@ -610,7 +693,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         return update.chapters.count { rc -> manga.chapters.none { it.remoteId == rc.url } }
     }
 
-    fun refreshAllRemote(silent: Boolean = false) {
+    fun refreshAllRemote(silent: Boolean = false, showOverlay: Boolean = false) {
         viewModelScope.launch {
             val remotes = state.value.library.filter {
                 it.remoteId != null && (it.source == "mangadex" || it.source.startsWith("ext:"))
@@ -619,18 +702,23 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 if (!silent) _message.emit("No online titles yet — add one from Browse.")
                 return@launch
             }
-            if (!silent) _busy.value = "checking ${remotes.size} online title${if (remotes.size == 1) "" else "s"}..."
+            if (!silent) _refreshing.value = true
+            if (!silent && showOverlay) _busy.value = "checking ${remotes.size} online title${if (remotes.size == 1) "" else "s"}..."
             var newChapters = 0
             var failures = 0
-            remotes.forEach { manga ->
-                runCatching {
-                    if (manga.source.startsWith("ext:")) refreshExtensionInternal(manga)
-                    else refreshMangaInternal(manga)
+            try {
+                remotes.forEach { manga ->
+                    runCatching {
+                        if (manga.source.startsWith("ext:")) refreshExtensionInternal(manga)
+                        else refreshMangaInternal(manga)
+                    }
+                        .onSuccess { newChapters += it }
+                        .onFailure { failures++ }
                 }
-                    .onSuccess { newChapters += it }
-                    .onFailure { failures++ }
+            } finally {
+                if (!silent) _refreshing.value = false
+                if (!silent && showOverlay) _busy.value = null
             }
-            if (!silent) _busy.value = null
             repo.markLibraryUpdated()
             if (silent) {
                 if (newChapters > 0) _message.emit("Found $newChapters new chapter${if (newChapters == 1) "" else "s"} in the background ♡")
@@ -694,6 +782,10 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             _message.tryEmit("This chapter is already stored on your device.")
             return
         }
+        if (state.value.settings.downloadOnlyOnWifi && !isOnWifi()) {
+            _message.tryEmit("Wi-Fi only downloads enabled — connect to Wi-Fi or turn it off in Settings.")
+            return
+        }
         val added = enqueueDownloads(listOf(mangaId to chapterId))
         if (added > 0) {
             _message.tryEmit("Downloading ${chapter.title}...")
@@ -708,6 +800,10 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (targets.isEmpty()) {
             _message.tryEmit("All chapters are already saved offline.")
+            return
+        }
+        if (state.value.settings.downloadOnlyOnWifi && !isOnWifi()) {
+            _message.tryEmit("Wi-Fi only downloads enabled — connect to Wi-Fi or turn it off in Settings.")
             return
         }
         val added = enqueueDownloads(targets.map { mangaId to it.id })
@@ -924,7 +1020,8 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         val chapter = manga.chapters.firstOrNull { it.id == chapterId } ?: return false
         if (chapter.pages.isNotEmpty()) return true
         val dir = File(getApplication<Application>().filesDir, "library/$mangaId/offline/$chapterId")
-        val parallelism = state.value.settings.concurrentDownloads.coerceIn(1, 6)
+        val prefetchDir = File(getApplication<Application>().cacheDir, "kizuna-pages/$mangaId/$chapterId")
+        val parallelism = (state.value.settings.concurrentDownloads * 2).coerceIn(4, 10)
         return try {
             val local: List<String> = if (manga.source.startsWith("ext:")) {
                 val urls = pagesFor(mangaId, chapterId, prefetch = false).getOrElse { throw it }
@@ -946,11 +1043,17 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                                         return@async null
                                     }
                                     val dest = pageFile(dir, index, url)
-                                    val ok = if (dest.exists() && isImageFile(dest)) {
-                                        true
-                                    } else {
-                                        if (dest.exists()) dest.delete()
-                                        downloadPageWithRetry(httpSource, url, dest, trackCancel = true)
+                                    val cached = pageFile(prefetchDir, index, url)
+                                    val ok = when {
+                                        dest.exists() && isImageFile(dest) -> true
+                                        cached.exists() && isImageFile(cached) -> runCatching {
+                                            cached.copyTo(dest, overwrite = true)
+                                            true
+                                        }.getOrDefault(false)
+                                        else -> {
+                                            if (dest.exists()) dest.delete()
+                                            downloadPageWithRetry(httpSource, url, dest, trackCancel = true)
+                                        }
                                     }
                                     if (ok) {
                                         updateDownloadPageProgress(chapterId, doneCounter.incrementAndGet(), urls.size)
@@ -1109,10 +1212,23 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         if (pageList.isEmpty()) return Result.failure(IOException("No pages available."))
-        val imageUrls = pageList.map { page ->
-            val url = absoluteUrl(source.baseUrl, page.imageUrl ?: runCatching { source.getImageUrl(page) }.getOrNull().orEmpty())
-            if (url.isNotBlank()) page.imageUrl = url
-            url
+        val imageUrls = kotlinx.coroutines.coroutineScope {
+            val sem = Semaphore(6)
+            pageList.map { page ->
+                async(Dispatchers.IO) {
+                    val raw = page.imageUrl ?: run {
+                        sem.acquire()
+                        try {
+                            runCatching { source.getImageUrl(page) }.getOrNull().orEmpty()
+                        } finally {
+                            sem.release()
+                        }
+                    }
+                    val url = absoluteUrl(source.baseUrl, raw)
+                    if (url.isNotBlank()) page.imageUrl = url
+                    url
+                }
+            }.awaitAll()
         }
         if (imageUrls.isEmpty() || imageUrls.any { it.isBlank() }) {
             return Result.failure(IOException("Could not resolve page images."))
@@ -1175,7 +1291,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 val stream = response.body?.byteStream() ?: return@runCatching false
                 dest.parentFile?.mkdirs()
                 val temp = File(dest.parentFile, dest.name + ".part")
-                stream.use { input -> temp.outputStream().use { input.copyTo(it) } }
+                stream.use { input -> temp.outputStream().use { input.copyTo(it, bufferSize = 65_536) } }
                 if (!isImageFile(temp)) {
                     if (trackCancel) android.util.Log.w("KizunaExt", "downloadPage non-image body (${temp.length()} bytes) for $url")
                     temp.delete()
@@ -1186,7 +1302,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     temp.copyTo(dest, overwrite = true)
                     temp.delete()
                 }
-                isImageFile(dest)
+                dest.exists() && dest.length() >= 12L
             }
         } finally {
             if (trackCancel) activeDownloadCalls.remove(call)
@@ -1363,6 +1479,79 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         _globalSearch.value = GlobalSearchState()
     }
 
+    suspend fun fetchRemotePreview(sourceId: String, remote: RemoteManga): RemotePreviewInfo {
+        val key = "$sourceId:${remote.id}"
+        remotePreviewCache[key]?.let { return it }
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                kotlinx.coroutines.withTimeout(15_000L) {
+                    if (sourceId == "mangadex") {
+                        val chapters = api.chapters(remote.id)
+                        RemotePreviewInfo(
+                            chapterCount = chapters.size,
+                            latestChapter = chapters.firstOrNull()?.let { ch ->
+                                ch.title.ifBlank { "Chapter ${ch.number}" }
+                            },
+                            description = remote.description.takeIf { it.isNotBlank() },
+                            author = remote.author.takeIf { it.isNotBlank() },
+                            loading = false
+                        )
+                    } else {
+                        val sid = sourceId.removePrefix("ext:").toLongOrNull()
+                            ?: return@withTimeout RemotePreviewInfo(loading = false, error = true)
+                        val source = extensionManager.sourceById(sid)
+                            ?: return@withTimeout RemotePreviewInfo(loading = false, error = true)
+                        val smanga = extensionMangaMap[remote.id]?.second
+                            ?: SManga.create().apply { url = remote.id; title = remote.title }
+                        val update = source.getMangaUpdate(
+                            smanga,
+                            emptyList(),
+                            fetchDetails = remote.description.isBlank() || remote.author.isBlank(),
+                            fetchChapters = true
+                        )
+                        RemotePreviewInfo(
+                            chapterCount = update.chapters.size,
+                            latestChapter = update.chapters.firstOrNull()?.name,
+                            description = update.manga.description?.takeIf { it.isNotBlank() }
+                                ?: remote.description.takeIf { it.isNotBlank() },
+                            author = update.manga.author?.takeIf { it.isNotBlank() }
+                                ?: remote.author.takeIf { it.isNotBlank() },
+                            loading = false
+                        )
+                    }
+                }
+            }.getOrElse {
+                RemotePreviewInfo(loading = false, error = true)
+            }
+        }
+        if (!result.error) {
+            remotePreviewCache[key] = result
+        }
+        return result
+    }
+
+    fun searchTagAcrossSources(tag: String) {
+        val clean = tag.trim()
+        if (clean.isBlank()) return
+        val pinned = state.value.settings.pinnedSourceIds
+        val allOnline = buildList {
+            add(Triple("mangadex", "MangaDex", "en"))
+            extensionManager.allSources().forEach { src ->
+                add(Triple("ext:${src.id}", src.name, src.lang.ifBlank { "all" }.lowercase()))
+            }
+        }.distinctBy { it.first }
+        val pinnedOnline = allOnline.filter { it.first in pinned }
+        val targets = if (pinnedOnline.isNotEmpty()) {
+            pinnedOnline
+        } else {
+            allOnline.filter { it.first == "mangadex" || it.third == "en" || it.third == "all" }
+        }
+        _browseTab.value = "sources"
+        _activeSourceId.value = null
+        _selectedExtensionSourceId.value = null
+        globalSearch(clean, targets, usingPinned = pinnedOnline.isNotEmpty())
+    }
+
     fun globalSearch(
         rawQuery: String,
         targets: List<Triple<String, String, String>>,
@@ -1402,14 +1591,16 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                                 val result = runCatching {
                                     kotlinx.coroutines.withTimeout(15_000L) {
                                         if (sourceId == "mangadex") {
-                                            api.search(query, 0, state.value.settings.showNsfw).distinctBy { it.id }
+                                            api.browse(sort = "popular", query = query, tag = query, offset = 0, includeNsfw = state.value.settings.showNsfw).distinctBy { it.id }
                                         } else {
                                             val id = sourceId.removePrefix("ext:").toLongOrNull()
                                                 ?: return@withTimeout emptyList<RemoteManga>()
                                             val source = extensionManager.sourceById(id)
                                                 ?: return@withTimeout emptyList<RemoteManga>()
                                             val baseUrl = (source as? eu.kanade.tachiyomi.source.online.HttpSource)?.baseUrl.orEmpty()
-                                            val page = source.getSearchManga(1, query, FilterList())
+                                            val (filters, matchedTag) = buildExtensionFilters(source, sort = "popular", tag = query)
+                                            val searchQuery = if (matchedTag) "" else query
+                                            val page = source.getSearchManga(1, searchQuery, filters)
                                             cacheExtensionManga(source, page.mangas)
                                             page.mangas.map { it.toRemoteManga(baseUrl) }.distinctBy { it.id }
                                         }
@@ -1563,55 +1754,49 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadExtensionPopular(force: Boolean = false) {
         val sourceId = _selectedExtensionSourceId.value ?: return
-        val source = extensionManager.sourceById(sourceId) ?: return
         val current = _extensionBrowse.value
         val sameSource = extensionBrowseSourceId == sourceId
         if (!force && sameSource && current.loading) return
-        if (!force && sameSource && current.items.isNotEmpty() && current.query.isBlank()) return
+        if (!force && sameSource && current.items.isNotEmpty() && current.query.isBlank() && current.sort == "popular" && current.tag == null) return
+        browseExtension(sort = "popular", query = "", tag = null)
+    }
+
+    fun searchExtension(query: String) {
+        val current = _extensionBrowse.value
+        browseExtension(sort = current.sort, query = query, tag = current.tag)
+    }
+
+    fun setExtensionSort(sort: String) {
+        val current = _extensionBrowse.value
+        browseExtension(sort = sort, query = current.query, tag = current.tag)
+    }
+
+    fun toggleExtensionTag(tag: String) {
+        val current = _extensionBrowse.value
+        val nextTag = if (current.tag.equals(tag, ignoreCase = true)) null else tag
+        browseExtension(sort = current.sort, query = current.query, tag = nextTag)
+    }
+
+    private fun browseExtension(sort: String, query: String, tag: String?) {
+        val sourceId = _selectedExtensionSourceId.value ?: return
+        val source = extensionManager.sourceById(sourceId) ?: return
         extensionBrowseJob?.cancel()
         extensionBrowseSourceId = sourceId
         extensionBrowseJob = viewModelScope.launch {
             _extensionBrowse.value = BrowseUiState(
                 loading = true,
                 error = null,
-                query = "",
-                items = if (force || !sameSource) emptyList() else current.items,
+                query = query,
+                sort = sort,
+                tag = tag,
+                items = emptyList(),
                 offset = 0,
                 endReached = false
             )
             extensionPage = 1
-            runCatching { withContext(Dispatchers.IO) { source.getPopularManga(1) } }
-                .onSuccess { page ->
-                    if (extensionBrowseSourceId != sourceId) return@onSuccess
-                    cacheExtensionManga(source, page.mangas)
-                    val baseUrl = (source as? eu.kanade.tachiyomi.source.online.HttpSource)?.baseUrl.orEmpty()
-                    val items = page.mangas.map { it.toRemoteManga(baseUrl) }.distinctBy { it.id }
-                    extensionPage = 2
-                    _extensionBrowse.value = BrowseUiState(
-                        loading = false,
-                        items = items,
-                        offset = 2,
-                        endReached = !page.hasNextPage
-                    )
-                }
-                .onFailure { e ->
-                    if (e is kotlinx.coroutines.CancellationException) throw e
-                    if (extensionBrowseSourceId != sourceId) return@onFailure
-                    android.util.Log.w("KizunaExt", "getPopularManga failed for $sourceId", e)
-                    _extensionBrowse.value = _extensionBrowse.value.copy(loading = false, error = friendlyError(e))
-                }
-        }
-    }
-
-    fun searchExtension(query: String) {
-        val sourceId = _selectedExtensionSourceId.value ?: return
-        val source = extensionManager.sourceById(sourceId) ?: return
-        extensionBrowseJob?.cancel()
-        extensionBrowseSourceId = sourceId
-        extensionBrowseJob = viewModelScope.launch {
-            _extensionBrowse.value = BrowseUiState(loading = true, query = query)
-            extensionPage = 1
-            runCatching { withContext(Dispatchers.IO) { source.getSearchManga(1, query, FilterList()) } }
+            runCatching {
+                withContext(Dispatchers.IO) { fetchExtensionPage(source, 1, sort, query, tag) }
+            }
                 .onSuccess { page ->
                     if (extensionBrowseSourceId != sourceId) return@onSuccess
                     cacheExtensionManga(source, page.mangas)
@@ -1621,6 +1806,8 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     _extensionBrowse.value = BrowseUiState(
                         loading = false,
                         query = query,
+                        sort = sort,
+                        tag = tag,
                         items = items,
                         offset = 2,
                         endReached = !page.hasNextPage
@@ -1629,7 +1816,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 .onFailure { e ->
                     if (e is kotlinx.coroutines.CancellationException) throw e
                     if (extensionBrowseSourceId != sourceId) return@onFailure
-                    android.util.Log.w("KizunaExt", "getPopularManga failed for $sourceId", e)
+                    android.util.Log.w("KizunaExt", "browseExtension failed for $sourceId", e)
                     _extensionBrowse.value = _extensionBrowse.value.copy(loading = false, error = friendlyError(e))
                 }
         }
@@ -1645,7 +1832,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             _extensionBrowse.value = current.copy(loadingMore = true)
             runCatching {
                 withContext(Dispatchers.IO) {
-                    if (current.query.isBlank()) source.getPopularManga(page) else source.getSearchManga(page, current.query, FilterList())
+                    fetchExtensionPage(source, page, current.sort, current.query, current.tag)
                 }
             }.onSuccess { p ->
                 if (extensionBrowseSourceId != sourceId) return@onSuccess
@@ -1665,6 +1852,117 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 _extensionBrowse.value = _extensionBrowse.value.copy(loadingMore = false, error = friendlyError(e))
             }
         }
+    }
+
+    private suspend fun fetchExtensionPage(
+        source: Source,
+        page: Int,
+        sort: String,
+        query: String,
+        tag: String?
+    ): eu.kanade.tachiyomi.source.model.MangasPage {
+        val cat = source as? eu.kanade.tachiyomi.source.CatalogueSource
+        val hasQuery = query.isNotBlank()
+        val hasTag = !tag.isNullOrBlank()
+        if (!hasQuery && !hasTag) {
+            return when (sort) {
+                "newest" -> {
+                    if (cat?.supportsLatest == true) source.getLatestUpdates(page)
+                    else {
+                        val (filters, _) = buildExtensionFilters(source, sort = "newest", tag = null)
+                        runCatching { source.getSearchManga(page, "", filters) }
+                            .getOrElse { source.getPopularManga(page) }
+                    }
+                }
+                "oldest" -> {
+                    val (filters, _) = buildExtensionFilters(source, sort = "oldest", tag = null)
+                    val res = runCatching { source.getSearchManga(page, "", filters) }
+                        .getOrElse { source.getPopularManga(page) }
+                    if (res.mangas.isNotEmpty()) res else source.getPopularManga(page).let {
+                        eu.kanade.tachiyomi.source.model.MangasPage(it.mangas.reversed(), it.hasNextPage)
+                    }
+                }
+                else -> source.getPopularManga(page)
+            }
+        }
+        val (filters, matchedTag) = buildExtensionFilters(source, sort = sort, tag = tag)
+        val effectiveQuery = when {
+            hasQuery -> query
+            hasTag && !matchedTag -> tag.orEmpty()
+            else -> ""
+        }
+        return source.getSearchManga(page, effectiveQuery, filters)
+    }
+
+    private fun buildExtensionFilters(
+        source: Source,
+        sort: String,
+        tag: String?
+    ): Pair<FilterList, Boolean> {
+        val cat = source as? eu.kanade.tachiyomi.source.CatalogueSource ?: return FilterList() to false
+        val filters = runCatching { cat.getFilterList() }.getOrElse { return FilterList() to false }
+        var matchedTag = false
+        val targetTag = tag?.trim()?.lowercase().orEmpty()
+
+        fun visit(items: List<*>) {
+            for (f in items) {
+                when (f) {
+                    is eu.kanade.tachiyomi.source.model.Filter.Group<*> -> visit(f.state)
+                    is eu.kanade.tachiyomi.source.model.Filter.CheckBox -> {
+                        if (targetTag.isNotEmpty() && f.name.trim().equals(targetTag, ignoreCase = true)) {
+                            f.state = true
+                            matchedTag = true
+                        }
+                    }
+                    is eu.kanade.tachiyomi.source.model.Filter.TriState -> {
+                        if (targetTag.isNotEmpty() && f.name.trim().equals(targetTag, ignoreCase = true)) {
+                            f.state = eu.kanade.tachiyomi.source.model.Filter.TriState.STATE_INCLUDE
+                            matchedTag = true
+                        }
+                    }
+                    is eu.kanade.tachiyomi.source.model.Filter.Select<*> -> {
+                        if (targetTag.isNotEmpty()) {
+                            val idx = f.values.indexOfFirst { it.toString().trim().equals(targetTag, ignoreCase = true) }
+                            if (idx >= 0) {
+                                f.state = idx
+                                matchedTag = true
+                            }
+                        }
+                        if (sort == "newest") {
+                            val idx = f.values.indexOfFirst {
+                                val s = it.toString().lowercase()
+                                s.contains("new") || s.contains("latest") || s.contains("update")
+                            }
+                            if (idx >= 0) f.state = idx
+                        } else if (sort == "oldest") {
+                            val idx = f.values.indexOfFirst {
+                                val s = it.toString().lowercase()
+                                s.contains("old") || s.contains("created") || s.contains("a-z")
+                            }
+                            if (idx >= 0) f.state = idx
+                        }
+                    }
+                    is eu.kanade.tachiyomi.source.model.Filter.Sort -> {
+                        if (sort == "newest") {
+                            val idx = f.values.indexOfFirst {
+                                val s = it.lowercase()
+                                s.contains("new") || s.contains("latest") || s.contains("update")
+                            }
+                            if (idx >= 0) f.state = eu.kanade.tachiyomi.source.model.Filter.Sort.Selection(idx, ascending = false)
+                        } else if (sort == "oldest") {
+                            val cur = f.state
+                            val idx = f.values.indexOfFirst {
+                                val s = it.lowercase()
+                                s.contains("old") || s.contains("date") || s.contains("create") || s.contains("update")
+                            }.takeIf { it >= 0 } ?: cur?.index ?: 0
+                            f.state = eu.kanade.tachiyomi.source.model.Filter.Sort.Selection(idx, ascending = true)
+                        }
+                    }
+                }
+            }
+        }
+        runCatching { visit(filters.list) }
+        return filters to matchedTag
     }
 
     private fun cacheExtensionManga(source: Source, mangas: List<SManga>) {

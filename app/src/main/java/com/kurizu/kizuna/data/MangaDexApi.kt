@@ -2,6 +2,8 @@ package com.kurizu.kizuna.data
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -33,42 +35,61 @@ data class RemoteChapter(
 class MangaDexApi {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 12
+        })
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .callTimeout(45, TimeUnit.SECONDS)
         .build()
 
     private val base = "https://api.mangadex.org".toHttpUrl()
+    private val tagIds = java.util.concurrent.ConcurrentHashMap<String, String>()
 
-    suspend fun popular(offset: Int = 0, includeNsfw: Boolean = false): List<RemoteManga> = withContext(Dispatchers.IO) {
-        val url = base.newBuilder()
-            .addPathSegments("manga")
-            .addQueryParameter("limit", "24")
-            .addQueryParameter("offset", offset.toString())
-            .addQueryParameter("includes[]", "cover_art")
-            .addQueryParameter("includes[]", "author")
-            .addQueryParameter("contentRating[]", "safe")
-            .addQueryParameter("contentRating[]", "suggestive")
-            .apply {
-                if (includeNsfw) {
-                    addQueryParameter("contentRating[]", "erotica")
-                    addQueryParameter("contentRating[]", "pornographic")
+    private fun resolveTagId(tagName: String): String? {
+        val key = tagName.trim().lowercase()
+        if (key.isBlank()) return null
+        tagIds[key]?.let { return it }
+        runCatching {
+            val json = requestJson("https://api.mangadex.org/manga/tag")
+            val data = json.optJSONArray("data") ?: return@runCatching
+            for (i in 0 until data.length()) {
+                val item = data.optJSONObject(i) ?: continue
+                val id = item.optString("id")
+                val name = item.optJSONObject("attributes")?.optJSONObject("name")?.optString("en").orEmpty()
+                if (id.isNotBlank() && name.isNotBlank()) {
+                    tagIds[name.trim().lowercase()] = id
                 }
             }
-            .addQueryParameter("availableTranslatedLanguage[]", "en")
-            .addQueryParameter("hasAvailableChapters", "true")
-            .addQueryParameter("order[followedCount]", "desc")
-            .build()
-        parseMangaList(requestJson(url.toString()))
+        }
+        return tagIds[key]
     }
 
-    suspend fun search(query: String, offset: Int = 0, includeNsfw: Boolean = false): List<RemoteManga> = withContext(Dispatchers.IO) {
-        if (query.isBlank()) return@withContext popular(offset, includeNsfw)
+    suspend fun popular(offset: Int = 0, includeNsfw: Boolean = false): List<RemoteManga> =
+        browse(sort = "popular", query = "", tag = null, offset = offset, includeNsfw = includeNsfw)
+
+    suspend fun search(query: String, offset: Int = 0, includeNsfw: Boolean = false): List<RemoteManga> =
+        browse(sort = "popular", query = query, tag = null, offset = offset, includeNsfw = includeNsfw)
+
+    suspend fun browse(
+        sort: String = "popular",
+        query: String = "",
+        tag: String? = null,
+        offset: Int = 0,
+        includeNsfw: Boolean = false
+    ): List<RemoteManga> = withContext(Dispatchers.IO) {
+        val tagUuid = tag?.takeIf { it.isNotBlank() }?.let { resolveTagId(it) }
+        val effectiveQuery = if (query.isBlank() && tag != null && tagUuid == null) tag else query
         val url = base.newBuilder()
             .addPathSegments("manga")
             .addQueryParameter("limit", "24")
             .addQueryParameter("offset", offset.toString())
-            .addQueryParameter("title", query.trim())
+            .apply {
+                if (effectiveQuery.isNotBlank()) addQueryParameter("title", effectiveQuery.trim())
+                if (tagUuid != null) addQueryParameter("includedTags[]", tagUuid)
+            }
             .addQueryParameter("includes[]", "cover_art")
             .addQueryParameter("includes[]", "author")
             .addQueryParameter("contentRating[]", "safe")
@@ -81,7 +102,16 @@ class MangaDexApi {
             }
             .addQueryParameter("availableTranslatedLanguage[]", "en")
             .addQueryParameter("hasAvailableChapters", "true")
-            .addQueryParameter("order[relevance]", "desc")
+            .apply {
+                when (sort) {
+                    "newest" -> addQueryParameter("order[latestUploadedChapter]", "desc")
+                    "oldest" -> addQueryParameter("order[createdAt]", "asc")
+                    else -> {
+                        if (effectiveQuery.isNotBlank()) addQueryParameter("order[relevance]", "desc")
+                        else addQueryParameter("order[followedCount]", "desc")
+                    }
+                }
+            }
             .build()
         parseMangaList(requestJson(url.toString()))
     }

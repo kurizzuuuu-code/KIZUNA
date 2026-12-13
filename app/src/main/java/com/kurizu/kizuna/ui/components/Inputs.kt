@@ -24,10 +24,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.kurizu.kizuna.ui.theme.Ink
-import com.kurizu.kizuna.ui.theme.InkSoft
 import com.kurizu.kizuna.ui.theme.Lilac
-import com.kurizu.kizuna.ui.theme.Paper
+import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
 import com.kurizu.kizuna.ui.theme.PinkHot
 import com.kurizu.kizuna.ui.theme.QuicksandFamily
 
@@ -42,17 +40,18 @@ fun PixelTextField(
     singleLine: Boolean = true,
     onDone: () -> Unit = {}
 ) {
+    val palette = LocalKizunaPalette.current
     Box(
         modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(Paper)
-            .border(2.5.dp, Ink, RoundedCornerShape(12.dp))
+            .background(palette.inputBg)
+            .border(2.5.dp, palette.border, RoundedCornerShape(12.dp))
             .padding(horizontal = 12.dp, vertical = 9.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (leadingIcon != null) {
-                Icon(leadingIcon, null, tint = InkSoft, modifier = Modifier.width(18.dp))
+                Icon(leadingIcon, null, tint = palette.cardTextSoft, modifier = Modifier.width(18.dp))
                 Spacer(Modifier.width(8.dp))
             }
             Box(Modifier.weight(1f)) {
@@ -61,7 +60,7 @@ fun PixelTextField(
                         placeholder,
                         fontFamily = QuicksandFamily,
                         fontSize = 13.sp,
-                        color = Lilac
+                        color = if (palette.isDark) palette.cardTextSoft.copy(alpha = 0.7f) else Lilac
                     )
                 }
                 BasicTextField(
@@ -70,7 +69,7 @@ fun PixelTextField(
                     textStyle = TextStyle(
                         fontFamily = QuicksandFamily,
                         fontSize = 14.sp,
-                        color = Ink
+                        color = palette.inputText
                     ),
                     singleLine = singleLine,
                     cursorBrush = SolidColor(PinkHot),

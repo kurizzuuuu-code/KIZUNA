@@ -54,6 +54,7 @@ import com.kurizu.kizuna.ui.theme.Ink
 import com.kurizu.kizuna.ui.theme.InkSoft
 import com.kurizu.kizuna.ui.theme.Lilac
 import com.kurizu.kizuna.ui.theme.LocalAccent
+import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
 import com.kurizu.kizuna.ui.theme.Mist
 import com.kurizu.kizuna.ui.theme.Paper
 import com.kurizu.kizuna.ui.theme.PinkHot
@@ -136,17 +137,18 @@ fun HistoryScreen(
     }
 
     if (confirmClear) {
+        val palette = LocalKizunaPalette.current
         AlertDialog(
             onDismissRequest = { confirmClear = false },
-            containerColor = Paper,
-            titleContentColor = Ink,
-            textContentColor = InkSoft,
+            containerColor = palette.cardBg,
+            titleContentColor = palette.cardText,
+            textContentColor = palette.cardTextSoft,
             title = {
                 Text(
                     "clear history?",
                     fontFamily = ChangoFamily,
                     fontSize = 22.sp,
-                    color = Ink
+                    color = palette.cardText
                 )
             },
             text = {
@@ -155,7 +157,7 @@ fun HistoryScreen(
                     fontFamily = QuicksandFamily,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
             },
             confirmButton = {
@@ -170,7 +172,7 @@ fun HistoryScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmClear = false }) {
-                    Text("keep", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = InkSoft)
+                    Text("keep", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = palette.cardTextSoft)
                 }
             }
         )
@@ -184,6 +186,7 @@ private fun HistoryRow(
     at: Long,
     onOpen: () -> Unit
 ) {
+    val palette = LocalKizunaPalette.current
     Box(
         Modifier
             .fillMaxWidth()
@@ -194,14 +197,14 @@ private fun HistoryRow(
                 .matchParentSize()
                 .padding(top = 5.dp)
                 .clip(RoundedCornerShape(14.dp))
-                .background(Ink.copy(alpha = 0.9f))
+                .background(palette.shadow)
         )
         Row(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp))
-                .background(Paper)
-                .border(2.5.dp, Ink, RoundedCornerShape(14.dp))
+                .background(palette.cardBg)
+                .border(2.5.dp, palette.border, RoundedCornerShape(14.dp))
                 .clickable(onClick = onOpen)
                 .padding(10.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -210,7 +213,7 @@ private fun HistoryRow(
                 Modifier
                     .size(46.dp, 62.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .border(2.dp, Ink, RoundedCornerShape(8.dp))
+                    .border(2.dp, palette.border, RoundedCornerShape(8.dp))
             ) {
                 CoverArt(manga.cover, Modifier.fillMaxSize(), manga.title)
             }
@@ -221,7 +224,7 @@ private fun HistoryRow(
                     fontFamily = QuicksandFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
-                    color = Ink,
+                    color = palette.cardText,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -230,7 +233,7 @@ private fun HistoryRow(
                     chapter.title,
                     fontFamily = QuicksandFamily,
                     fontSize = 12.sp,
-                    color = InkSoft,
+                    color = palette.cardTextSoft,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

@@ -25,9 +25,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,12 +56,14 @@ import com.kurizu.kizuna.ui.theme.Ink
 import com.kurizu.kizuna.ui.theme.InkSoft
 import com.kurizu.kizuna.ui.theme.Lilac
 import com.kurizu.kizuna.ui.theme.LocalAccent
+import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
 import com.kurizu.kizuna.ui.theme.Mist
 import com.kurizu.kizuna.ui.theme.Paper
 import com.kurizu.kizuna.ui.theme.PinkHot
 import com.kurizu.kizuna.ui.theme.QuicksandFamily
 import com.kurizu.kizuna.ui.theme.SilkscreenFamily
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UpdatesScreen(
     state: PersistedState,
@@ -66,6 +72,7 @@ fun UpdatesScreen(
     onBrowse: () -> Unit,
     vm: KizunaViewModel
 ) {
+    val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val updates = remember(state.library) {
         state.library.mapNotNull { manga ->
             val chapter = manga.chapters.maxByOrNull { it.addedAt } ?: return@mapNotNull null
@@ -73,91 +80,95 @@ fun UpdatesScreen(
         }.sortedByDescending { it.second.addedAt }
     }
     val onlineCount = remember(state.library) {
-        state.library.count { it.source == "mangadex" }
+        state.library.count { it.source == "mangadex" || it.source.startsWith("ext:") }
     }
 
-    LazyColumn(
-        modifier = Modifier
+    Column(
+        Modifier
             .fillMaxSize()
-            .statusBarsPadding(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .statusBarsPadding()
     ) {
-        item {
+        Box(Modifier.padding(horizontal = 16.dp)) {
             ScreenHeader(
                 title = "updates",
-                subtitle = "fresh chapters from your shelf",
-                actions = {
-                    IconButtonPixel(
-                        icon = Icons.Default.Refresh,
-                        contentDescription = "Check for updates",
-                        accent = Mist,
-                        onClick = { vm.refreshAllRemote() }
-                    )
-                }
+                subtitle = "swipe down to refresh"
             )
         }
 
-        item {
-            WindowCard(
-                title = "updates.log",
-                badge = if (onlineCount > 0) "$onlineCount online" else "local only",
-                modifier = Modifier.fillMaxWidth()
+        PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = { vm.refreshAllRemote() },
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "♡",
-                        fontFamily = QuicksandFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 18.sp,
-                        color = PinkHot
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (onlineCount > 0) {
-                            "Tap refresh to ask MangaDex what's new. Local imports show up here the moment you add them."
-                        } else {
-                            "You're reading offline-first. Add a MangaDex title from Browse to pull in new chapter updates."
-                        },
-                        fontFamily = QuicksandFamily,
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp,
-                        color = InkSoft,
-                        modifier = Modifier.weight(1f)
+                item {
+                    WindowCard(
+                        title = "updates.log",
+                        badge = if (onlineCount > 0) "$onlineCount online" else "local only",
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "♡",
+                                fontFamily = QuicksandFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp,
+                                color = PinkHot
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (onlineCount > 0) {
+                                    "Swipe down to check your online titles for new chapters. Local imports show up here as soon as you add them."
+                                } else {
+                                    "You're reading offline-first. Add an online title from Browse to pull in new chapter updates."
+                                },
+                                fontFamily = QuicksandFamily,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                color = LocalKizunaPalette.current.cardTextSoft,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+
+                if (updates.isEmpty()) {
+                    item {
+                        EmptyState(
+                            title = "all quiet",
+                            body = "No chapters yet. Add something to your shelf and its newest chapter will land here."
+                        ) {
+                            PixelButton("browse sources", icon = Icons.Default.Explore, onClick = onBrowse)
+                        }
+                    }
+                }
+
+                items(updates, key = { it.first.id }) { (manga, chapter) ->
+                    UpdateRow(
+                        manga = manga,
+                        chapter = chapter,
+                        onOpen = { onOpenReader(manga.id, chapter.id) },
+                        onLongPress = { onOpenManga(manga.id) }
                     )
                 }
-            }
-        }
 
-        if (updates.isEmpty()) {
-            item {
-                EmptyState(
-                    title = "all quiet",
-                    body = "No chapters yet. Add something to your shelf and its newest chapter will land here."
-                ) {
-                    PixelButton("browse mangadex", icon = Icons.Default.Explore, onClick = onBrowse)
-                }
-            }
-        }
-
-        items(updates, key = { it.first.id }) { (manga, chapter) ->
-            UpdateRow(
-                manga = manga,
-                chapter = chapter,
-                onOpen = { onOpenReader(manga.id, chapter.id) },
-                onLongPress = { onOpenManga(manga.id) }
-            )
-        }
-
-        if (updates.isNotEmpty()) {
-            item {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Sticker("♡ ${updates.count { !it.second.read }} unread", rotate = 2f, accent = Lilac)
+                if (updates.isNotEmpty()) {
+                    item {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Sticker("♡ ${updates.count { !it.second.read }} unread", rotate = 2f, accent = Lilac)
+                        }
+                    }
                 }
             }
         }
@@ -172,6 +183,7 @@ private fun UpdateRow(
     onOpen: () -> Unit,
     onLongPress: () -> Unit
 ) {
+    val palette = LocalKizunaPalette.current
     Box(
         Modifier
             .fillMaxWidth()
@@ -182,14 +194,14 @@ private fun UpdateRow(
                 .matchParentSize()
                 .padding(top = 5.dp)
                 .clip(RoundedCornerShape(14.dp))
-                .background(Ink.copy(alpha = 0.9f))
+                .background(palette.shadow)
         )
         Row(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp))
-                .background(Paper)
-                .border(2.5.dp, Ink, RoundedCornerShape(14.dp))
+                .background(palette.cardBg)
+                .border(2.5.dp, palette.border, RoundedCornerShape(14.dp))
                 .combinedClickable(onClick = onOpen, onLongClick = onLongPress)
                 .padding(10.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -198,7 +210,7 @@ private fun UpdateRow(
                 Modifier
                     .size(48.dp, 66.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .border(2.dp, Ink, RoundedCornerShape(8.dp))
+                    .border(2.dp, palette.border, RoundedCornerShape(8.dp))
             ) {
                 CoverArt(manga.cover, Modifier.fillMaxSize(), manga.title)
             }
@@ -209,7 +221,7 @@ private fun UpdateRow(
                     fontFamily = QuicksandFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
-                    color = Ink,
+                    color = palette.cardText,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -218,7 +230,7 @@ private fun UpdateRow(
                     chapter.title,
                     fontFamily = QuicksandFamily,
                     fontSize = 12.sp,
-                    color = InkSoft,
+                    color = palette.cardTextSoft,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

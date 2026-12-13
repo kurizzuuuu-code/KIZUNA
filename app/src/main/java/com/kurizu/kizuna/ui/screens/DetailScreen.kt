@@ -1,8 +1,10 @@
 package com.kurizu.kizuna.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +29,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
@@ -35,9 +38,11 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,6 +50,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -75,6 +81,7 @@ import com.kurizu.kizuna.ui.theme.InkSoft
 import com.kurizu.kizuna.ui.theme.Lilac
 import com.kurizu.kizuna.ui.theme.Lime
 import com.kurizu.kizuna.ui.theme.LocalAccent
+import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
 import com.kurizu.kizuna.ui.theme.Mist
 import com.kurizu.kizuna.ui.theme.Orchid
 import com.kurizu.kizuna.ui.theme.Paper
@@ -82,12 +89,15 @@ import com.kurizu.kizuna.ui.theme.PinkHot
 import com.kurizu.kizuna.ui.theme.QuicksandFamily
 import com.kurizu.kizuna.ui.theme.SilkscreenFamily
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DetailScreen(
     state: PersistedState,
     mangaId: String,
     onBack: () -> Unit,
     onOpenReader: (String, String) -> Unit,
+    onSearchTag: (String) -> Unit = {},
+    onOpenWebView: (String, String) -> Unit = { _, _ -> },
     vm: KizunaViewModel
 ) {
     val manga = state.library.firstOrNull { it.id == mangaId }
@@ -116,7 +126,8 @@ fun DetailScreen(
     var showCategories by remember { mutableStateOf(false) }
 
     val downloads by vm.downloads.collectAsStateWithLifecycle()
-    val sorted = remember(manga.chapters) { manga.sortedChapters }
+    val refreshing by vm.refreshing.collectAsStateWithLifecycle()
+    val sorted = remember(manga.chapters, manga.chapterOrder) { manga.sortedChapters }
     val nextChapter = remember(manga) {
         manga.currentChapter?.takeIf { !it.read }
             ?: manga.nextChapter
@@ -133,119 +144,139 @@ fun DetailScreen(
     }
     val activeDownload = downloads?.takeIf { it.mangaId == manga.id }
 
-    LazyColumn(
-        modifier = Modifier
+    Column(
+        Modifier
             .fillMaxSize()
-            .statusBarsPadding(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .statusBarsPadding()
     ) {
-        item {
-            Box {
-                ScreenHeader(
-                    title = "manga.info",
-                    subtitle = sourceLabel(manga.source),
-                    onBack = onBack,
-                    actions = {
-                        IconButtonPixel(
-                            icon = Icons.Default.MoreVert,
-                            contentDescription = "More actions",
-                            accent = Mist,
-                            onClick = { menuOpen = true }
+        Box(Modifier.padding(horizontal = 16.dp)) {
+            ScreenHeader(
+                title = "manga.info",
+                subtitle = sourceLabel(manga.source),
+                onBack = onBack,
+                actions = {
+                    IconButtonPixel(
+                        icon = Icons.Default.MoreVert,
+                        contentDescription = "More actions",
+                        accent = Mist,
+                        onClick = { menuOpen = true }
+                    )
+                }
+            )
+            Box(
+                Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.TopEnd
+            ) {
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { DetailMenuText("mark all chapters read") },
+                        leadingIcon = { Icon(Icons.Default.CheckCircle, null, tint = Lime) },
+                        onClick = {
+                            menuOpen = false
+                            vm.markAllRead(manga.id)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { DetailMenuText("manage categories") },
+                        leadingIcon = { Icon(Icons.Default.MenuBook, null, tint = Orchid) },
+                        onClick = {
+                            menuOpen = false
+                            showCategories = true
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            DetailMenuText(
+                                if (manga.chapterOrder == "desc") "chapters: oldest first"
+                                else "chapters: newest first"
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Default.Refresh, null, tint = Mist) },
+                        onClick = {
+                            menuOpen = false
+                            vm.setChapterOrder(manga.id, if (manga.chapterOrder == "desc") "asc" else "desc")
+                        }
+                    )
+                    if (undownloadedCount > 0 && activeDownload == null) {
+                        DropdownMenuItem(
+                            text = { DetailMenuText("download all ($undownloadedCount)") },
+                            leadingIcon = { Icon(Icons.Default.Download, null, tint = Orchid) },
+                            onClick = {
+                                menuOpen = false
+                                vm.downloadAllChapters(manga.id)
+                            }
                         )
                     }
-                )
-                Box(
-                    Modifier.fillMaxWidth(),
-                    contentAlignment = Alignment.TopEnd
-                ) {
-                    DropdownMenu(
-                        expanded = menuOpen,
-                        onDismissRequest = { menuOpen = false }
-                    ) {
+                    if (activeDownload != null) {
                         DropdownMenuItem(
-                            text = { DetailMenuText("mark all chapters read") },
-                            leadingIcon = { Icon(Icons.Default.CheckCircle, null, tint = Lime) },
+                            text = { DetailMenuText("cancel downloads") },
+                            leadingIcon = { Icon(Icons.Default.Close, null, tint = PinkHot) },
                             onClick = {
                                 menuOpen = false
-                                vm.markAllRead(manga.id)
+                                vm.cancelAllDownloads()
                             }
                         )
+                    }
+                    if (downloadedCount > 0) {
                         DropdownMenuItem(
-                            text = { DetailMenuText("manage categories") },
-                            leadingIcon = { Icon(Icons.Default.MenuBook, null, tint = Orchid) },
-                            onClick = {
-                                menuOpen = false
-                                showCategories = true
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                DetailMenuText(
-                                    if (manga.chapterOrder == "desc") "chapters: oldest first"
-                                    else "chapters: newest first"
-                                )
-                            },
-                            leadingIcon = { Icon(Icons.Default.Refresh, null, tint = Mist) },
-                            onClick = {
-                                menuOpen = false
-                                vm.setChapterOrder(manga.id, if (manga.chapterOrder == "desc") "asc" else "desc")
-                            }
-                        )
-                        if (undownloadedCount > 0 && activeDownload == null) {
-                            DropdownMenuItem(
-                                text = { DetailMenuText("download all ($undownloadedCount)") },
-                                leadingIcon = { Icon(Icons.Default.Download, null, tint = Orchid) },
-                                onClick = {
-                                    menuOpen = false
-                                    vm.downloadAllChapters(manga.id)
-                                }
-                            )
-                        }
-                        if (activeDownload != null) {
-                            DropdownMenuItem(
-                                text = { DetailMenuText("cancel downloads") },
-                                leadingIcon = { Icon(Icons.Default.Close, null, tint = PinkHot) },
-                                onClick = {
-                                    menuOpen = false
-                                    vm.cancelAllDownloads()
-                                }
-                            )
-                        }
-                        if (downloadedCount > 0) {
-                            DropdownMenuItem(
-                                text = { DetailMenuText("delete all downloads ($downloadedCount)") },
-                                leadingIcon = { Icon(Icons.Default.Delete, null, tint = PinkHot) },
-                                onClick = {
-                                    menuOpen = false
-                                    vm.deleteAllMangaDownloads(manga.id)
-                                }
-                            )
-                        }
-                        if (manga.remoteId != null) {
-                            DropdownMenuItem(
-                                text = { DetailMenuText("check for new chapters") },
-                                leadingIcon = { Icon(Icons.Default.Refresh, null, tint = Lilac) },
-                                onClick = {
-                                    menuOpen = false
-                                    vm.refreshRemote(manga.id)
-                                }
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { DetailMenuText("remove from shelf") },
+                            text = { DetailMenuText("delete all downloads ($downloadedCount)") },
                             leadingIcon = { Icon(Icons.Default.Delete, null, tint = PinkHot) },
                             onClick = {
                                 menuOpen = false
-                                confirmDelete = true
+                                vm.deleteAllMangaDownloads(manga.id)
                             }
                         )
                     }
+                    if (manga.remoteId != null) {
+                        DropdownMenuItem(
+                            text = { DetailMenuText("open in webview") },
+                            leadingIcon = { Icon(Icons.Default.Language, null, tint = Orchid) },
+                            onClick = {
+                                menuOpen = false
+                                val url = vm.webUrlForManga(manga)
+                                if (url != null) onOpenWebView(url, manga.title)
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { DetailMenuText("check for new chapters") },
+                            leadingIcon = { Icon(Icons.Default.Refresh, null, tint = Lilac) },
+                            onClick = {
+                                menuOpen = false
+                                vm.refreshRemote(manga.id)
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { DetailMenuText("remove from shelf") },
+                        leadingIcon = { Icon(Icons.Default.Delete, null, tint = PinkHot) },
+                        onClick = {
+                            menuOpen = false
+                            confirmDelete = true
+                        }
+                    )
                 }
             }
         }
 
-        item { HeroCard(manga, state.categories) }
+        PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = {
+                if (manga.remoteId != null) vm.refreshRemote(manga.id)
+            },
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+
+        item { HeroCard(manga, state.categories, onSearchTag = onSearchTag) }
 
         item {
             Row(
@@ -279,16 +310,6 @@ fun DetailScreen(
                         vm.downloadAllChapters(manga.id)
                     }
                 }
-                if (manga.remoteId != null) {
-                    IconButtonPixel(
-                        icon = Icons.Default.Refresh,
-                        contentDescription = "Refresh chapters",
-                        accent = Mist,
-                        size = 44.dp
-                    ) {
-                        vm.refreshRemote(manga.id)
-                    }
-                }
             }
         }
 
@@ -302,6 +323,7 @@ fun DetailScreen(
                     badge = "${activeDownload.completedChapters}/${activeDownload.totalChapters}",
                     modifier = Modifier.fillMaxWidth()
                 ) {
+                    val palette = LocalKizunaPalette.current
                     Text(
                         buildString {
                             append("saving ${activeDownload.currentChapterTitle}")
@@ -312,7 +334,7 @@ fun DetailScreen(
                         fontFamily = QuicksandFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,
-                        color = Ink,
+                        color = palette.cardText,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -344,7 +366,7 @@ fun DetailScreen(
                         "${manga.unreadCount} unread · ${manga.chapters.size} total",
                         fontFamily = SilkscreenFamily,
                         fontSize = 8.sp,
-                        color = InkSoft,
+                        color = LocalKizunaPalette.current.cardTextSoft,
                         modifier = Modifier.weight(1f)
                     )
                     KizunaChip(
@@ -368,7 +390,7 @@ fun DetailScreen(
                         fontFamily = QuicksandFamily,
                         fontSize = 13.sp,
                         lineHeight = 20.sp,
-                        color = InkSoft
+                        color = LocalKizunaPalette.current.cardTextSoft
                     )
                 }
             }
@@ -395,7 +417,13 @@ fun DetailScreen(
                     color = Lilac
                 )
                 Spacer(Modifier.weight(1f))
-                Sticker("reading order", rotate = 2f, accent = Lilac)
+                KizunaChip(
+                    text = if (manga.chapterOrder == "desc") "newest ↑" else "oldest ↓",
+                    selected = manga.chapterOrder == "desc",
+                    onClick = {
+                        vm.setChapterOrder(manga.id, if (manga.chapterOrder == "desc") "asc" else "desc")
+                    }
+                )
             }
         }
 
@@ -403,7 +431,6 @@ fun DetailScreen(
             val isActive = downloads?.currentChapterId == chapter.id
             val isQueued = chapter.id in (downloads?.queuedChapterIds ?: emptySet())
             ChapterRow(
-                manga = manga,
                 chapter = chapter,
                 isDownloading = isActive,
                 isQueued = isQueued,
@@ -422,44 +449,42 @@ fun DetailScreen(
                     { vm.cancelChapterDownload(chapter.id) }
                 } else {
                     null
-                },
-                onDeleteDownload = if (chapter.pages.isNotEmpty() && (manga.source == "mangadex" || manga.source.startsWith("ext:"))) {
-                    { vm.deleteChapterDownload(manga.id, chapter.id) }
-                } else {
-                    null
                 }
             )
         }
 
-        if (sorted.isEmpty()) {
-            item {
-                EmptyState(
-                    title = "no chapters yet",
-                    body = "This title has no readable chapters. Try refreshing the source."
-                )
-            }
-        }
+                if (sorted.isEmpty()) {
+                    item {
+                        EmptyState(
+                            title = "no chapters yet",
+                            body = "This title has no readable chapters. Swipe down to refresh from the source."
+                        )
+                    }
+                }
 
-        item {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Sticker("♡ ${manga.title}", rotate = -2f, accent = Mist)
+                item {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Sticker("♡ ${manga.title}", rotate = -2f, accent = Mist)
+                    }
+                }
             }
         }
     }
 
     if (showCategories) {
+        val palette = LocalKizunaPalette.current
         AlertDialog(
             onDismissRequest = { showCategories = false },
-            containerColor = Paper,
-            titleContentColor = Ink,
-            textContentColor = InkSoft,
+            containerColor = palette.cardBg,
+            titleContentColor = palette.cardText,
+            textContentColor = palette.cardTextSoft,
             title = {
-                Text("shelf categories", fontFamily = ChangoFamily, fontSize = 22.sp, color = Ink)
+                Text("shelf categories", fontFamily = ChangoFamily, fontSize = 22.sp, color = palette.cardText)
             },
             text = {
                 Column {
@@ -469,7 +494,7 @@ fun DetailScreen(
                             fontFamily = QuicksandFamily,
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
-                            color = InkSoft
+                            color = palette.cardTextSoft
                         )
                     }
                     state.categories.forEach { category ->
@@ -494,7 +519,7 @@ fun DetailScreen(
                                 fontFamily = QuicksandFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp,
-                                color = Ink
+                                color = palette.cardText
                             )
                         }
                     }
@@ -509,26 +534,27 @@ fun DetailScreen(
     }
 
     if (confirmDelete) {
+        val palette = LocalKizunaPalette.current
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
-            containerColor = Paper,
-            titleContentColor = Ink,
-            textContentColor = InkSoft,
+            containerColor = palette.cardBg,
+            titleContentColor = palette.cardText,
+            textContentColor = palette.cardTextSoft,
             title = {
                 Text(
                     "remove from shelf?",
                     fontFamily = ChangoFamily,
                     fontSize = 22.sp,
-                    color = Ink
+                    color = palette.cardText
                 )
             },
             text = {
                 Text(
-                    "This deletes the imported pages for “${manga.title}”. Bundled samples can be restored from the add menu on your shelf.",
+                    "This removes “${manga.title}”, its reading history, and any downloaded chapters from your shelf.",
                     fontFamily = QuicksandFamily,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
             },
             confirmButton = {
@@ -553,7 +579,7 @@ fun DetailScreen(
                         "keep",
                         fontFamily = SilkscreenFamily,
                         fontSize = 10.sp,
-                        color = InkSoft
+                        color = palette.cardTextSoft
                     )
                 }
             }
@@ -573,7 +599,12 @@ private fun DetailMenuText(text: String) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HeroCard(manga: Manga, categories: List<com.kurizu.kizuna.data.Category>) {
+private fun HeroCard(
+    manga: Manga,
+    categories: List<com.kurizu.kizuna.data.Category>,
+    onSearchTag: (String) -> Unit = {}
+) {
+    val palette = LocalKizunaPalette.current
     val categoryNames = manga.categoryIds.mapNotNull { id ->
         categories.firstOrNull { it.id == id }?.name
     }
@@ -588,7 +619,7 @@ private fun HeroCard(manga: Manga, categories: List<com.kurizu.kizuna.data.Categ
                     .width(112.dp)
                     .aspectRatio(0.68f)
                     .clip(RoundedCornerShape(12.dp))
-                    .border(3.dp, Ink, RoundedCornerShape(12.dp))
+                    .border(3.dp, palette.border, RoundedCornerShape(12.dp))
             ) {
                 CoverArt(manga.cover, Modifier.fillMaxSize(), manga.title)
             }
@@ -599,7 +630,7 @@ private fun HeroCard(manga: Manga, categories: List<com.kurizu.kizuna.data.Categ
                     fontFamily = ChangoFamily,
                     fontSize = 24.sp,
                     lineHeight = 26.sp,
-                    color = Ink
+                    color = palette.cardText
                 )
                 if (manga.author.isNotBlank()) {
                     Spacer(Modifier.height(3.dp))
@@ -608,7 +639,7 @@ private fun HeroCard(manga: Manga, categories: List<com.kurizu.kizuna.data.Categ
                         fontFamily = QuicksandFamily,
                         fontWeight = FontWeight.Medium,
                         fontSize = 12.sp,
-                        color = InkSoft,
+                        color = palette.cardTextSoft,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -618,7 +649,7 @@ private fun HeroCard(manga: Manga, categories: List<com.kurizu.kizuna.data.Categ
                     "${manga.chapters.size} chapters · ${manga.unreadCount} unread",
                     fontFamily = SilkscreenFamily,
                     fontSize = 8.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
                 if (manga.publicationStatus.isNotBlank()) {
                     Spacer(Modifier.height(2.dp))
@@ -646,7 +677,7 @@ private fun HeroCard(manga: Manga, categories: List<com.kurizu.kizuna.data.Categ
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        manga.tags.take(6).forEach { tag ->
+                        manga.tags.take(10).forEach { tag ->
                             Text(
                                 tag,
                                 fontFamily = SilkscreenFamily,
@@ -657,7 +688,8 @@ private fun HeroCard(manga: Manga, categories: List<com.kurizu.kizuna.data.Categ
                                     .clip(RoundedCornerShape(5.dp))
                                     .background(Mist)
                                     .border(1.5.dp, Ink, RoundedCornerShape(5.dp))
-                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    .clickable { onSearchTag(tag) }
+                                    .padding(horizontal = 6.dp, vertical = 3.dp)
                             )
                         }
                     }
@@ -667,38 +699,40 @@ private fun HeroCard(manga: Manga, categories: List<com.kurizu.kizuna.data.Categ
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChapterRow(
-    manga: Manga,
     chapter: Chapter,
     isDownloading: Boolean = false,
     isQueued: Boolean = false,
     onOpen: () -> Unit,
     onToggleRead: () -> Unit,
     onDownload: (() -> Unit)?,
-    onCancelDownload: (() -> Unit)? = null,
-    onDeleteDownload: (() -> Unit)? = null
+    onCancelDownload: (() -> Unit)? = null
 ) {
+    val palette = LocalKizunaPalette.current
     val offline = chapter.pages.isNotEmpty()
+    val readDimAlpha = if (chapter.read) 0.52f else 1f
     Box(
         Modifier
             .fillMaxWidth()
             .padding(bottom = 2.dp)
+            .alpha(readDimAlpha)
     ) {
         Box(
             Modifier
                 .matchParentSize()
                 .padding(top = 5.dp)
                 .clip(RoundedCornerShape(12.dp))
-                .background(Ink.copy(alpha = 0.9f))
+                .background(palette.shadow)
         )
         Row(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
-                .background(Paper)
-                .border(2.5.dp, Ink, RoundedCornerShape(12.dp))
-                .clickable(onClick = onOpen)
+                .background(if (chapter.read) palette.cardBgDim else palette.cardBg)
+                .border(2.5.dp, palette.border, RoundedCornerShape(12.dp))
+                .combinedClickable(onClick = onOpen, onLongClick = onToggleRead)
                 .padding(horizontal = 10.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -707,7 +741,7 @@ private fun ChapterRow(
                     .size(42.dp)
                     .clip(RoundedCornerShape(9.dp))
                     .background(if (chapter.read) Lilac else LocalAccent.current)
-                    .border(2.dp, Ink, RoundedCornerShape(9.dp)),
+                    .border(2.dp, palette.border, RoundedCornerShape(9.dp)),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -723,10 +757,10 @@ private fun ChapterRow(
                 Text(
                     chapter.title,
                     fontFamily = QuicksandFamily,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = if (chapter.read) FontWeight.Medium else FontWeight.Bold,
                     fontSize = 13.sp,
                     lineHeight = 16.sp,
-                    color = Ink,
+                    color = if (chapter.read) palette.cardTextSoft else palette.cardText,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -741,7 +775,7 @@ private fun ChapterRow(
                     },
                     fontFamily = SilkscreenFamily,
                     fontSize = 7.sp,
-                    color = if (offline) Orchid else InkSoft,
+                    color = if (offline && !chapter.read) Orchid else palette.cardTextSoft,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -759,15 +793,6 @@ private fun ChapterRow(
                     size = 32.dp,
                     onClick = onCancelDownload
                 )
-            } else if (onDeleteDownload != null) {
-                Spacer(Modifier.width(6.dp))
-                IconButtonPixel(
-                    icon = Icons.Default.Delete,
-                    contentDescription = "Delete downloaded chapter",
-                    accent = Mist,
-                    size = 32.dp,
-                    onClick = onDeleteDownload
-                )
             } else if (onDownload != null) {
                 Spacer(Modifier.width(6.dp))
                 IconButtonPixel(
@@ -778,14 +803,6 @@ private fun ChapterRow(
                     onClick = onDownload
                 )
             }
-            Spacer(Modifier.width(6.dp))
-            IconButtonPixel(
-                icon = if (chapter.read) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                contentDescription = "Toggle read",
-                accent = if (chapter.read) Lime else Mist,
-                size = 32.dp,
-                onClick = onToggleRead
-            )
         }
     }
 }

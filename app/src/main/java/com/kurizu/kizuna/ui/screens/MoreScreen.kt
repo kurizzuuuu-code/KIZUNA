@@ -78,6 +78,7 @@ import com.kurizu.kizuna.ui.theme.InkSoft
 import com.kurizu.kizuna.ui.theme.Lilac
 import com.kurizu.kizuna.ui.theme.Lime
 import com.kurizu.kizuna.ui.theme.LocalAccent
+import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
 import com.kurizu.kizuna.ui.theme.Mist
 import com.kurizu.kizuna.ui.theme.Orchid
 import com.kurizu.kizuna.ui.theme.Paper
@@ -96,6 +97,7 @@ fun MoreScreen(
     onOpenExtensions: () -> Unit,
     vm: KizunaViewModel
 ) {
+    val palette = LocalKizunaPalette.current
     val settings = state.settings
     val installedExts by vm.installedExtensions.collectAsStateWithLifecycle()
     val availableExts by vm.availableExtensions.collectAsStateWithLifecycle()
@@ -149,13 +151,13 @@ fun MoreScreen(
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("kurizu", fontFamily = ChangoFamily, fontSize = 24.sp, color = Ink)
+                        Text("kurizu", fontFamily = ChangoFamily, fontSize = 24.sp, color = palette.cardText)
                         Text(
                             "artist · developer · night owl",
                             fontFamily = QuicksandFamily,
                             fontWeight = FontWeight.Medium,
                             fontSize = 12.sp,
-                            color = InkSoft
+                            color = palette.cardTextSoft
                         )
                         Spacer(Modifier.height(6.dp))
                         Sticker("♡ pixel hearts forever", rotate = -2f)
@@ -167,7 +169,7 @@ fun MoreScreen(
                     fontFamily = QuicksandFamily,
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
             }
         }
@@ -180,6 +182,13 @@ fun MoreScreen(
                 titleIcon = Icons.Default.Tune,
                 modifier = Modifier.fillMaxWidth()
             ) {
+                SettingLabel("theme")
+                ChipRow(
+                    options = listOf("light" to "light", "dark" to "dark"),
+                    selected = settings.themeMode,
+                    onSelect = { value -> vm.updateSettings { it.copy(themeMode = value) } }
+                )
+                Spacer(Modifier.height(14.dp))
                 SettingLabel("start screen")
                 ChipRow(
                     options = listOf(
@@ -312,7 +321,7 @@ fun MoreScreen(
                         fontFamily = QuicksandFamily,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
-                        color = InkSoft
+                        color = palette.cardTextSoft
                     )
                 }
                 state.categories.forEach { category ->
@@ -333,13 +342,13 @@ fun MoreScreen(
                                 fontFamily = QuicksandFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp,
-                                color = Ink
+                                color = palette.cardText
                             )
                             Text(
                                 "$count title${if (count == 1) "" else "s"} · tap to rename",
                                 fontFamily = SilkscreenFamily,
                                 fontSize = 7.sp,
-                                color = InkSoft
+                                color = palette.cardTextSoft
                             )
                         }
                         IconButtonPixel(
@@ -372,7 +381,7 @@ fun MoreScreen(
                     "Assign categories from a title's ⋮ menu on its detail page.",
                     fontFamily = GaeguFamily,
                     fontSize = 15.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
             }
         }
@@ -532,7 +541,7 @@ fun MoreScreen(
                     fontFamily = QuicksandFamily,
                     fontSize = 11.sp,
                     lineHeight = 16.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
             }
         }
@@ -549,7 +558,7 @@ fun MoreScreen(
                     fontFamily = QuicksandFamily,
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
                 Spacer(Modifier.height(10.dp))
                 SettingToggle(
@@ -583,7 +592,7 @@ fun MoreScreen(
                     "Service logins arrive with the next sync build. Statuses still live locally.",
                     fontFamily = GaeguFamily,
                     fontSize = 15.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
             }
         }
@@ -601,7 +610,7 @@ fun MoreScreen(
                         "${settings.repositoryUrls.size}",
                         fontFamily = ChangoFamily,
                         fontSize = 30.sp,
-                        color = Ink
+                        color = palette.cardText
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
@@ -609,7 +618,7 @@ fun MoreScreen(
                         fontFamily = QuicksandFamily,
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
-                        color = InkSoft,
+                        color = palette.cardTextSoft,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -633,7 +642,7 @@ fun MoreScreen(
                     "Add, remove and browse repositories from Browse → Extensions.",
                     fontFamily = GaeguFamily,
                     fontSize = 15.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
             }
         }
@@ -674,7 +683,7 @@ fun MoreScreen(
                     fontFamily = QuicksandFamily,
                     fontSize = 11.sp,
                     lineHeight = 16.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -695,14 +704,14 @@ fun MoreScreen(
                 Spacer(Modifier.height(14.dp))
                 SettingLabel("storage")
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(vm.formatBytes(storage), fontFamily = ChangoFamily, fontSize = 26.sp, color = Ink)
+                    Text(vm.formatBytes(storage), fontFamily = ChangoFamily, fontSize = 26.sp, color = palette.cardText)
                     Spacer(Modifier.width(8.dp))
                     Text(
                         "$localCount local import${if (localCount == 1) "" else "s"} · $offlineChapters chapter${if (offlineChapters == 1) "" else "s"} offline",
                         fontFamily = SilkscreenFamily,
                         fontSize = 8.sp,
                         lineHeight = 12.sp,
-                        color = InkSoft,
+                        color = palette.cardTextSoft,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -751,13 +760,13 @@ fun MoreScreen(
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("kizuna", fontFamily = ChangoFamily, fontSize = 28.sp, color = Ink)
+                        Text("kizuna", fontFamily = ChangoFamily, fontSize = 28.sp, color = palette.cardText)
                         Text(
                             "Japanese for bond — the thread between people and the stories they love.",
                             fontFamily = QuicksandFamily,
                             fontSize = 11.sp,
                             lineHeight = 15.sp,
-                            color = InkSoft
+                            color = palette.cardTextSoft
                         )
                     }
                 }
@@ -769,7 +778,7 @@ fun MoreScreen(
                     fontFamily = SilkscreenFamily,
                     fontSize = 7.sp,
                     lineHeight = 13.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -807,10 +816,10 @@ fun MoreScreen(
     renameCategory?.let { category ->
         AlertDialog(
             onDismissRequest = { renameCategory = null },
-            containerColor = Paper,
-            titleContentColor = Ink,
-            textContentColor = InkSoft,
-            title = { Text("rename category", fontFamily = ChangoFamily, fontSize = 22.sp, color = Ink) },
+            containerColor = palette.cardBg,
+            titleContentColor = palette.cardText,
+            textContentColor = palette.cardTextSoft,
+            title = { Text("rename category", fontFamily = ChangoFamily, fontSize = 22.sp, color = palette.cardText) },
             text = {
                 var value by remember(category.id) { mutableStateOf(category.name) }
                 PixelTextField(
@@ -834,17 +843,17 @@ fun MoreScreen(
     if (confirmDeleteImports) {
         AlertDialog(
             onDismissRequest = { confirmDeleteImports = false },
-            containerColor = Paper,
-            titleContentColor = Ink,
-            textContentColor = InkSoft,
-            title = { Text("delete every import?", fontFamily = ChangoFamily, fontSize = 22.sp, color = Ink) },
+            containerColor = palette.cardBg,
+            titleContentColor = palette.cardText,
+            textContentColor = palette.cardTextSoft,
+            title = { Text("delete every import?", fontFamily = ChangoFamily, fontSize = 22.sp, color = palette.cardText) },
             text = {
                 Text(
-                    "This removes all locally imported titles and their copied pages. Sample shelf titles and online entries stay.",
+                    "This removes all locally imported titles and their copied pages. Online entries stay.",
                     fontFamily = QuicksandFamily,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
             },
             confirmButton = {
@@ -859,7 +868,7 @@ fun MoreScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmDeleteImports = false }) {
-                    Text("keep", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = InkSoft)
+                    Text("keep", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = palette.cardTextSoft)
                 }
             }
         )
@@ -868,17 +877,17 @@ fun MoreScreen(
     if (confirmRestore) {
         AlertDialog(
             onDismissRequest = { confirmRestore = false },
-            containerColor = Paper,
-            titleContentColor = Ink,
-            textContentColor = InkSoft,
-            title = { Text("restore a backup?", fontFamily = ChangoFamily, fontSize = 22.sp, color = Ink) },
+            containerColor = palette.cardBg,
+            titleContentColor = palette.cardText,
+            textContentColor = palette.cardTextSoft,
+            title = { Text("restore a backup?", fontFamily = ChangoFamily, fontSize = 22.sp, color = palette.cardText) },
             text = {
                 Text(
                     "Restoring replaces your current shelf, categories, history and settings with the backup file. This cannot be undone.",
                     fontFamily = QuicksandFamily,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
-                    color = InkSoft
+                    color = palette.cardTextSoft
                 )
             },
             confirmButton = {
@@ -893,7 +902,7 @@ fun MoreScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmRestore = false }) {
-                    Text("cancel", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = InkSoft)
+                    Text("cancel", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = palette.cardTextSoft)
                 }
             }
         )
@@ -906,7 +915,7 @@ private fun SettingLabel(text: String) {
         text,
         fontFamily = SilkscreenFamily,
         fontSize = 8.sp,
-        color = InkSoft
+        color = LocalKizunaPalette.current.cardTextSoft
     )
     Spacer(Modifier.height(6.dp))
 }
@@ -934,6 +943,7 @@ private fun SettingToggle(
     checked: Boolean,
     onToggle: () -> Unit
 ) {
+    val palette = LocalKizunaPalette.current
     Row(
         Modifier
             .fillMaxWidth()
@@ -946,14 +956,14 @@ private fun SettingToggle(
                 fontFamily = QuicksandFamily,
                 fontWeight = FontWeight.Bold,
                 fontSize = 13.sp,
-                color = Ink
+                color = palette.cardText
             )
             Text(
                 subtitle,
                 fontFamily = QuicksandFamily,
                 fontSize = 11.sp,
                 lineHeight = 15.sp,
-                color = InkSoft
+                color = palette.cardTextSoft
             )
         }
         Switch(
