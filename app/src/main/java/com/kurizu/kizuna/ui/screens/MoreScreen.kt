@@ -357,21 +357,12 @@ fun MoreScreen(
                     color = Orchid
                 )
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PixelButton(
-                        text = if (checkingAppUpdate) "checking..." else "check updates",
-                        icon = Icons.Default.Refresh,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        vm.checkForAppUpdate(silent = false)
-                    }
-                    PixelButton(
-                        text = "preview alert ♡",
-                        accent = Mist,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        vm.previewMascotUpdateNotification()
-                    }
+                PixelButton(
+                    text = if (checkingAppUpdate) "checking..." else "check for updates",
+                    icon = Icons.Default.Refresh,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    vm.checkForAppUpdate(silent = false)
                 }
             }
         }

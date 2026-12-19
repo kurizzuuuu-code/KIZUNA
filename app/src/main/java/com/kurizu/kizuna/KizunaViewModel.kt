@@ -2952,21 +2952,6 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun previewMascotUpdateNotification() {
-        val app = getApplication<Application>()
-        val clean = com.kurizu.kizuna.data.AppUpdater.normalizeVersion(BuildConfig.VERSION_NAME)
-        val sample = com.kurizu.kizuna.data.AppUpdateInfo(
-            version = clean,
-            tag = "v$clean",
-            releaseNotes = "• Novel Writer Pro with .epub export & Story Notes\n• Mihon-style Source Migration\n• Bookmarks, Reading Stats & 9 Light Novel sources",
-            apkUrl = "",
-            htmlUrl = "https://github.com/${com.kurizu.kizuna.data.AppUpdater.GITHUB_OWNER}/${com.kurizu.kizuna.data.AppUpdater.GITHUB_REPO}/releases"
-        )
-        com.kurizu.kizuna.data.AppUpdater.postMascotUpdateNotification(app, sample)
-        _appUpdate.value = sample
-        _message.tryEmit("Sent Kizuna update alert ♡")
-    }
-
     fun friendlyError(t: Throwable): String {
         val msg = t.message.orEmpty()
         return when {
