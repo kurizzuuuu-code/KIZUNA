@@ -158,6 +158,8 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     val appUpdateProgress = _appUpdateProgress.asStateFlow()
     private val _checkingAppUpdate = MutableStateFlow(false)
     val checkingAppUpdate = _checkingAppUpdate.asStateFlow()
+    private val _appUpdateStatus = MutableStateFlow<String?>(null)
+    val appUpdateStatus = _appUpdateStatus.asStateFlow()
 
     private val remotePageCache = object : LinkedHashMap<String, List<String>>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean =
@@ -2891,14 +2893,18 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 sp.edit().putLong("last_check_at", System.currentTimeMillis()).apply()
                 if (info != null) {
+                    _appUpdateStatus.value = "new update available: v${info.version} ♡"
                     val skipped = sp.getString("skipped_version", null)
                     if (!silent || skipped != info.version) {
                         _appUpdate.value = info
                         com.kurizu.kizuna.data.AppUpdater.postMascotUpdateNotification(app, info)
                     }
-                } else if (!silent) {
+                } else {
                     val clean = com.kurizu.kizuna.data.AppUpdater.normalizeVersion(BuildConfig.VERSION_NAME)
-                    _message.emit("You're on the latest kizuna (v$clean) ♡")
+                    _appUpdateStatus.value = "✓ already on the latest version (v$clean) ♡"
+                    if (!silent) {
+                        _message.emit("You're already on the latest version (v$clean) ♡")
+                    }
                 }
             } catch (t: Throwable) {
                 if (!silent) _message.emit(friendlyError(t))

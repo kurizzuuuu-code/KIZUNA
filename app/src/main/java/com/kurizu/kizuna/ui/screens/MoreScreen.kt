@@ -105,6 +105,7 @@ fun MoreScreen(
     val installedExts by vm.installedExtensions.collectAsStateWithLifecycle()
     val availableExts by vm.availableExtensions.collectAsStateWithLifecycle()
     val checkingAppUpdate by vm.checkingAppUpdate.collectAsStateWithLifecycle()
+    val appUpdateStatus by vm.appUpdateStatus.collectAsStateWithLifecycle()
     var confirmDeleteImports by remember { mutableStateOf(false) }
     var confirmRestore by remember { mutableStateOf(false) }
     var renameCategory by remember { mutableStateOf<Category?>(null) }
@@ -350,12 +351,36 @@ fun MoreScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 val currentVer = com.kurizu.kizuna.data.AppUpdater.normalizeVersion(com.kurizu.kizuna.BuildConfig.VERSION_NAME)
-                Text(
-                    "installed: kizuna v$currentVer · auto-checks GitHub Releases",
-                    fontFamily = SilkscreenFamily,
-                    fontSize = 7.sp,
-                    color = Orchid
-                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.chipBg)
+                        .border(1.5.dp, palette.border, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "current version: v$currentVer",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 8.sp,
+                            color = palette.cardText
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            when {
+                                checkingAppUpdate -> "checking GitHub Releases..."
+                                !appUpdateStatus.isNullOrBlank() -> appUpdateStatus.orEmpty()
+                                else -> "tap below to check for updates"
+                            },
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 11.sp,
+                            color = if (appUpdateStatus?.startsWith("✓") == true) Orchid else palette.cardTextSoft
+                        )
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 PixelButton(
                     text = if (checkingAppUpdate) "checking..." else "check for updates",

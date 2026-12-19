@@ -402,12 +402,20 @@ fun KizunaRoot(vm: KizunaViewModel) {
                         ) {
                             KizunaLoadingMascot(size = 86.dp, showBar = false)
                             Spacer(Modifier.height(6.dp))
+                            val currentClean = com.kurizu.kizuna.data.AppUpdater.normalizeVersion(BuildConfig.VERSION_NAME)
                             Text(
                                 "psst~ kizuna v${update.version} just dropped! ♡",
                                 fontFamily = QuicksandFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp,
                                 color = palette.cardText
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                "current: v$currentClean  →  latest: v${update.version}",
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 7.sp,
+                                color = palette.cardTextSoft
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
