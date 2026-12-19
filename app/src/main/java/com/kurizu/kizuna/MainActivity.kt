@@ -29,6 +29,7 @@ import com.kurizu.kizuna.ui.theme.KizunaTheme
 class MainActivity : ComponentActivity() {
 
     private var pendingImport by mutableStateOf<Uri?>(null)
+    private var pendingOpenUpdate by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -37,6 +38,7 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         pendingImport = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data
+        pendingOpenUpdate = intent?.getBooleanExtra(com.kurizu.kizuna.data.AppUpdater.EXTRA_OPEN_UPDATE, false) == true
         setContent {
             val vm: KizunaViewModel = viewModel()
             val state by vm.state.collectAsStateWithLifecycle()
@@ -44,8 +46,8 @@ class MainActivity : ComponentActivity() {
             val notifPermissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestPermission()
             ) { }
-            LaunchedEffect(state.settings.autoUpdateLibrary) {
-                if (state.settings.autoUpdateLibrary && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            LaunchedEffect(Unit) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     val granted = ContextCompat.checkSelfPermission(
                         this@MainActivity,
                         Manifest.permission.POST_NOTIFICATIONS
@@ -61,6 +63,12 @@ class MainActivity : ComponentActivity() {
                     vm.importCbz(uri)
                 }
             }
+            LaunchedEffect(pendingOpenUpdate) {
+                if (pendingOpenUpdate) {
+                    pendingOpenUpdate = false
+                    vm.checkForAppUpdate(silent = false)
+                }
+            }
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME) vm.reloadExtensions()
@@ -70,7 +78,7 @@ class MainActivity : ComponentActivity() {
             }
             KizunaTheme(
                 accentName = state.settings.accent,
-                darkMode = state.settings.themeMode == "dark"
+                themeMode = state.settings.themeMode
             ) {
                 KizunaRoot(vm)
             }
@@ -81,5 +89,8 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.action == Intent.ACTION_VIEW) pendingImport = intent.data
+        if (intent.getBooleanExtra(com.kurizu.kizuna.data.AppUpdater.EXTRA_OPEN_UPDATE, false)) {
+            pendingOpenUpdate = true
+        }
     }
 }

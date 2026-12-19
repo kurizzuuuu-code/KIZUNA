@@ -17,24 +17,31 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -44,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,17 +65,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kurizu.kizuna.KizunaViewModel
+import com.kurizu.kizuna.SourceSearchResult
 import com.kurizu.kizuna.data.Chapter
 import com.kurizu.kizuna.data.Manga
 import com.kurizu.kizuna.data.PersistedState
+import com.kurizu.kizuna.data.RemoteManga
 import com.kurizu.kizuna.ui.components.CoverArt
 import com.kurizu.kizuna.ui.components.EmptyState
 import com.kurizu.kizuna.ui.components.IconButtonPixel
 import com.kurizu.kizuna.ui.components.KizunaChip
+import com.kurizu.kizuna.ui.components.KizunaLoadingMascot
 import com.kurizu.kizuna.ui.components.PixelButton
 import com.kurizu.kizuna.ui.components.PixelProgress
+import com.kurizu.kizuna.ui.components.PixelTextField
 import com.kurizu.kizuna.ui.components.ScreenHeader
 import com.kurizu.kizuna.ui.components.Sticker
 import com.kurizu.kizuna.ui.components.WindowCard
@@ -96,6 +110,7 @@ fun DetailScreen(
     mangaId: String,
     onBack: () -> Unit,
     onOpenReader: (String, String) -> Unit,
+    onOpenWriter: (String, String) -> Unit = { _, _ -> },
     onSearchTag: (String) -> Unit = {},
     onOpenWebView: (String, String) -> Unit = { _, _ -> },
     vm: KizunaViewModel
@@ -124,6 +139,7 @@ fun DetailScreen(
     var menuOpen by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var showCategories by remember { mutableStateOf(false) }
+    var showMigrate by remember { mutableStateOf(false) }
 
     val downloads by vm.downloads.collectAsStateWithLifecycle()
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
@@ -133,13 +149,19 @@ fun DetailScreen(
             ?: manga.nextChapter
             ?: manga.chapters.firstOrNull()
     }
+    val isStudio = manga.source == "studio"
+    val isNovel = manga.source == "epub" || isStudio || manga.source.startsWith("novel:")
     val undownloadedCount = remember(manga.chapters, manga.source) {
         manga.chapters.count { ch ->
-            ch.pages.isEmpty() && ((manga.source == "mangadex" && ch.remoteId != null) || manga.source.startsWith("ext:"))
+            ch.pages.isEmpty() && (
+                (manga.source == "mangadex" && ch.remoteId != null) ||
+                    manga.source.startsWith("ext:") ||
+                    (manga.source.startsWith("novel:") && ch.remoteId != null)
+                )
         }
     }
     val downloadedCount = remember(manga.chapters, manga.source) {
-        if (manga.source == "local" || manga.source == "demo") 0
+        if (manga.source == "local" || manga.source == "demo" || manga.source == "epub" || manga.source == "studio") 0
         else manga.chapters.count { it.pages.isNotEmpty() }
     }
     val activeDownload = downloads?.takeIf { it.mangaId == manga.id }
@@ -171,6 +193,16 @@ fun DetailScreen(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false }
                 ) {
+                    if (isStudio) {
+                        DropdownMenuItem(
+                            text = { DetailMenuText("new chapter") },
+                            leadingIcon = { Icon(Icons.Default.Add, null, tint = Orchid) },
+                            onClick = {
+                                menuOpen = false
+                                vm.createStudioChapter(manga.id) { newId -> onOpenWriter(manga.id, newId) }
+                            }
+                        )
+                    }
                     DropdownMenuItem(
                         text = { DetailMenuText("mark all chapters read") },
                         leadingIcon = { Icon(Icons.Default.CheckCircle, null, tint = Lime) },
@@ -248,6 +280,14 @@ fun DetailScreen(
                                 vm.refreshRemote(manga.id)
                             }
                         )
+                        DropdownMenuItem(
+                            text = { DetailMenuText("migrate to another source") },
+                            leadingIcon = { Icon(Icons.Default.SwapHoriz, null, tint = LocalAccent.current) },
+                            onClick = {
+                                menuOpen = false
+                                showMigrate = true
+                            }
+                        )
                     }
                     DropdownMenuItem(
                         text = { DetailMenuText("remove from shelf") },
@@ -284,30 +324,61 @@ fun DetailScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                PixelButton(
-                    text = if (manga.readCount == 0) "start reading" else "resume",
-                    icon = Icons.Default.PlayArrow,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    nextChapter?.let { onOpenReader(manga.id, it.id) }
-                }
-                if (activeDownload != null) {
-                    IconButtonPixel(
-                        icon = Icons.Default.Close,
-                        contentDescription = "Cancel downloads",
-                        accent = PinkHot,
-                        size = 44.dp
+                if (isStudio) {
+                    PixelButton(
+                        text = "write",
+                        icon = Icons.Default.Edit,
+                        modifier = Modifier.weight(1f)
                     ) {
-                        vm.cancelAllDownloads()
+                        val target = manga.readingOrderChapters.lastOrNull()
+                        if (target != null) {
+                            onOpenWriter(manga.id, target.id)
+                        } else {
+                            vm.createStudioChapter(manga.id) { newId -> onOpenWriter(manga.id, newId) }
+                        }
                     }
-                } else if (undownloadedCount > 0) {
+                    PixelButton(
+                        text = "read",
+                        icon = Icons.Default.PlayArrow,
+                        accent = Mist,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        nextChapter?.let { onOpenReader(manga.id, it.id) }
+                    }
                     IconButtonPixel(
-                        icon = Icons.Default.Download,
-                        contentDescription = "Download all chapters",
+                        icon = Icons.Default.Add,
+                        contentDescription = "New chapter",
                         accent = Mist,
                         size = 44.dp
                     ) {
-                        vm.downloadAllChapters(manga.id)
+                        vm.createStudioChapter(manga.id) { newId -> onOpenWriter(manga.id, newId) }
+                    }
+                } else {
+                    PixelButton(
+                        text = if (manga.readCount == 0) "start reading" else "resume",
+                        icon = Icons.Default.PlayArrow,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        nextChapter?.let { onOpenReader(manga.id, it.id) }
+                    }
+                    if (activeDownload != null) {
+                        IconButtonPixel(
+                            icon = Icons.Default.Close,
+                            contentDescription = "Cancel downloads",
+                            accent = PinkHot,
+                            size = 44.dp
+                        ) {
+                            vm.cancelAllDownloads()
+                        }
+                    } else if (undownloadedCount > 0) {
+                        IconButtonPixel(
+                            icon = Icons.Default.Download,
+                            contentDescription = "Download all chapters",
+                            accent = Mist,
+                            size = 44.dp
+                        ) {
+                            vm.downloadAllChapters(manga.id)
+                        }
                     }
                 }
             }
@@ -432,13 +503,15 @@ fun DetailScreen(
             val isQueued = chapter.id in (downloads?.queuedChapterIds ?: emptySet())
             ChapterRow(
                 chapter = chapter,
+                isNovel = isNovel,
                 isDownloading = isActive,
                 isQueued = isQueued,
                 onOpen = { onOpenReader(manga.id, chapter.id) },
                 onToggleRead = { vm.markRead(manga.id, chapter.id, !chapter.read) },
                 onDownload = if (chapter.pages.isEmpty() && (
                         (manga.source == "mangadex" && chapter.remoteId != null) ||
-                            manga.source.startsWith("ext:")
+                            manga.source.startsWith("ext:") ||
+                            (manga.source.startsWith("novel:") && chapter.remoteId != null)
                     )
                 ) {
                     { vm.downloadChapter(manga.id, chapter.id) }
@@ -447,6 +520,11 @@ fun DetailScreen(
                 },
                 onCancelDownload = if (isActive || isQueued) {
                     { vm.cancelChapterDownload(chapter.id) }
+                } else {
+                    null
+                },
+                onEdit = if (isStudio) {
+                    { onOpenWriter(manga.id, chapter.id) }
                 } else {
                     null
                 }
@@ -530,6 +608,14 @@ fun DetailScreen(
                     Text("done", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = PinkHot)
                 }
             }
+        )
+    }
+
+    if (showMigrate) {
+        MigrateSourceDialog(
+            manga = manga,
+            vm = vm,
+            onDismiss = { showMigrate = false }
         )
     }
 
@@ -703,12 +789,14 @@ private fun HeroCard(
 @Composable
 private fun ChapterRow(
     chapter: Chapter,
+    isNovel: Boolean = false,
     isDownloading: Boolean = false,
     isQueued: Boolean = false,
     onOpen: () -> Unit,
     onToggleRead: () -> Unit,
     onDownload: (() -> Unit)?,
-    onCancelDownload: (() -> Unit)? = null
+    onCancelDownload: (() -> Unit)? = null,
+    onEdit: (() -> Unit)? = null
 ) {
     val palette = LocalKizunaPalette.current
     val offline = chapter.pages.isNotEmpty()
@@ -767,11 +855,16 @@ private fun ChapterRow(
                 Spacer(Modifier.height(2.dp))
                 Text(
                     buildString {
-                        append("${chapter.pageCount} pages · ${relativeTime(chapter.addedAt)}")
-                        if (offline) append(" · offline")
+                        if (isNovel) {
+                            append(if (offline) "offline" else "online")
+                            append(" · ${relativeTime(chapter.addedAt)}")
+                        } else {
+                            append("${chapter.pageCount} pages · ${relativeTime(chapter.addedAt)}")
+                            if (offline) append(" · offline")
+                        }
                         if (isDownloading) append(" · downloading...")
                         else if (isQueued) append(" · queued")
-                        if (chapter.started && !chapter.read) append(" · p.${chapter.lastPage + 1}")
+                        if (!isNovel && chapter.started && !chapter.read) append(" · p.${chapter.lastPage + 1}")
                     },
                     fontFamily = SilkscreenFamily,
                     fontSize = 7.sp,
@@ -802,7 +895,198 @@ private fun ChapterRow(
                     size = 32.dp,
                     onClick = onDownload
                 )
+            } else if (onEdit != null) {
+                Spacer(Modifier.width(6.dp))
+                IconButtonPixel(
+                    icon = Icons.Default.Edit,
+                    contentDescription = "Edit chapter",
+                    accent = Mist,
+                    size = 32.dp,
+                    onClick = onEdit
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun MigrateSourceDialog(
+    manga: Manga,
+    vm: KizunaViewModel,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalKizunaPalette.current
+    var query by remember { mutableStateOf(manga.title) }
+    var searchTick by remember { mutableStateOf(0) }
+    var searching by remember { mutableStateOf(true) }
+    var results by remember { mutableStateOf<List<SourceSearchResult>>(emptyList()) }
+    var pendingTarget by remember { mutableStateOf<Pair<SourceSearchResult, RemoteManga>?>(null) }
+
+    LaunchedEffect(searchTick) {
+        searching = true
+        results = vm.searchMigrationSources(manga, query)
+        searching = false
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            WindowCard(
+                title = "migrate.source",
+                badge = if (manga.isNovel) "novels" else "manga",
+                modifier = Modifier
+                    .widthIn(max = 460.dp)
+                    .fillMaxWidth()
+            ) {
+                Text(
+                    "Search other sources for “${manga.title}”. Your read chapters, status, and categories will be kept.",
+                    fontFamily = QuicksandFamily,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    color = palette.cardTextSoft
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    PixelTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = "title to search...",
+                        leadingIcon = Icons.Default.Search,
+                        modifier = Modifier.weight(1f),
+                        onDone = { searchTick++ }
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    PixelButton("go") { searchTick++ }
+                }
+                Spacer(Modifier.height(12.dp))
+                when {
+                    searching -> {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            KizunaLoadingMascot(size = 76.dp, showBar = true)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "scanning other sources...",
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 8.sp,
+                                color = palette.cardTextSoft
+                            )
+                        }
+                    }
+                    results.isEmpty() -> {
+                        Text(
+                            "No matches found in other sources. Try shortening the title above and tap GO.",
+                            fontFamily = QuicksandFamily,
+                            fontSize = 13.sp,
+                            color = palette.cardTextSoft,
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+                    }
+                    else -> {
+                        val flat = remember(results) {
+                            results.flatMap { res -> res.items.take(4).map { res to it } }
+                        }
+                        LazyColumn(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 360.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(flat, key = { (res, item) -> "${res.sourceId}:${item.id}" }) { (res, item) ->
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(palette.chipBg)
+                                        .border(2.dp, palette.border, RoundedCornerShape(10.dp))
+                                        .clickable { pendingTarget = res to item }
+                                        .padding(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .width(42.dp)
+                                            .aspectRatio(0.7f)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .border(1.5.dp, palette.border, RoundedCornerShape(6.dp))
+                                    ) {
+                                        CoverArt(item.coverUrl, Modifier.fillMaxSize(), item.title)
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            item.title,
+                                            fontFamily = QuicksandFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            color = palette.cardText,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            res.sourceName,
+                                            fontFamily = SilkscreenFamily,
+                                            fontSize = 7.sp,
+                                            color = Orchid
+                                        )
+                                    }
+                                    Icon(Icons.Default.SwapHoriz, null, tint = PinkHot, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                PixelButton("close", accent = Mist, modifier = Modifier.fillMaxWidth(), onClick = onDismiss)
+            }
+        }
+    }
+
+    pendingTarget?.let { (res, item) ->
+        AlertDialog(
+            onDismissRequest = { pendingTarget = null },
+            containerColor = palette.cardBg,
+            titleContentColor = palette.cardText,
+            textContentColor = palette.cardTextSoft,
+            title = {
+                Text("migrate to ${res.sourceName}?", fontFamily = ChangoFamily, fontSize = 19.sp, color = palette.cardText)
+            },
+            text = {
+                Text(
+                    "Replace the source for “${manga.title}” with “${item.title}” from ${res.sourceName}? Your read chapters and categories will be transferred automatically.",
+                    fontFamily = QuicksandFamily,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = palette.cardTextSoft
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingTarget = null
+                        onDismiss()
+                        vm.migrateManga(manga.id, res.sourceId, item)
+                    }
+                ) {
+                    Text("migrate", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = PinkHot)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingTarget = null }) {
+                    Text("cancel", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = palette.cardTextSoft)
+                }
+            }
+        )
     }
 }

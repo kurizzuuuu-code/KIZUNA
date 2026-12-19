@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
@@ -83,6 +84,7 @@ import com.kurizu.kizuna.KizunaViewModel
 import com.kurizu.kizuna.RemotePreviewInfo
 import com.kurizu.kizuna.data.ExtensionManager
 import com.kurizu.kizuna.data.Manga
+import com.kurizu.kizuna.data.NovelSourceRegistry
 import com.kurizu.kizuna.data.PersistedState
 import com.kurizu.kizuna.data.RemoteManga
 import com.kurizu.kizuna.data.Settings
@@ -92,6 +94,7 @@ import com.kurizu.kizuna.ui.components.IconButtonPixel
 import com.kurizu.kizuna.ui.components.KizunaChip
 import com.kurizu.kizuna.ui.components.KizunaLoadingMascot
 import com.kurizu.kizuna.ui.components.MangaCard
+import com.kurizu.kizuna.ui.components.MediaTypeBadge
 import com.kurizu.kizuna.ui.components.PixelButton
 import com.kurizu.kizuna.ui.components.PixelTextField
 import com.kurizu.kizuna.ui.components.ScreenHeader
@@ -230,7 +233,10 @@ private fun SourceList(
     val entries = remember(installedExts) {
         buildList {
             add(SourceEntry("mangadex", "MangaDex", "en", "Global scanlation catalogue · official API", "built-in"))
-            add(SourceEntry("local", "Local files", "—", "CBZ files and image folders imported on this device", "local"))
+            NovelSourceRegistry.all.forEach { ns ->
+                add(SourceEntry(ns.id, ns.name, "en", ns.subtitle, "light novel"))
+            }
+            add(SourceEntry("local", "Local files", "—", "CBZ files, EPUBs, and image folders on this device", "local"))
             installedExts
                 .sortedByDescending { it.versionCode }
                 .forEach { ext ->
@@ -260,7 +266,7 @@ private fun SourceList(
             .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.key == "en" }.thenByDescending { it.value })
             .map { it.key }
             .take(8)
-        listOf("en", "all") + top.filterNot { it == "en" }
+        listOf("en", "novels", "all") + top.filterNot { it == "en" }
     }
 
     val visible = remember(entries, query, langFilter, pinned) {
@@ -268,9 +274,10 @@ private fun SourceList(
             .filter { entry ->
                 val matchesLang = when {
                     query.isNotBlank() -> true
+                    langFilter == "novels" -> entry.badge == "light novel"
                     langFilter == "all" -> true
                     entry.id in pinned -> true
-                    entry.badge == "local" || entry.badge == "built-in" -> true
+                    entry.badge == "local" || entry.badge == "built-in" || entry.badge == "light novel" -> true
                     else -> entry.language.equals(langFilter, ignoreCase = true) ||
                         entry.language.equals("all", ignoreCase = true)
                 }
@@ -300,10 +307,14 @@ private fun SourceList(
             pinnedOnline
         } else {
             searchableOnline.filter { entry ->
-                langFilter == "all" ||
-                    entry.badge == "built-in" ||
-                    entry.language.equals(langFilter, ignoreCase = true) ||
-                    entry.language.equals("all", ignoreCase = true)
+                when (langFilter) {
+                    "novels" -> entry.badge == "light novel"
+                    "all" -> true
+                    else -> entry.badge == "built-in" ||
+                        entry.badge == "light novel" ||
+                        entry.language.equals(langFilter, ignoreCase = true) ||
+                        entry.language.equals("all", ignoreCase = true)
+                }
             }
         }
         base.map { Triple(it.id, it.name, it.language) }
@@ -481,15 +492,20 @@ private fun SourceList(
                         itemsIndexed(res.items.take(15), key = { idx, item -> "${res.sourceId}:${item.id}#$idx" }) { _, item ->
                             RemoteCard(
                                 item = item,
+                                isNovel = res.sourceId.startsWith("novel:"),
                                 modifier = Modifier.width(128.dp),
                                 onOpen = { selectedGlobal = res to item },
                                 onAdd = {
-                                    if (res.sourceId == "mangadex") {
-                                        vm.addRemote(item) { id -> onOpenManga(id) }
-                                    } else {
-                                        val sid = res.sourceId.removePrefix("ext:").toLongOrNull()
-                                        if (sid != null) {
-                                            vm.addExtensionManga(sid, item) { id -> onOpenManga(id) }
+                                    when {
+                                        res.sourceId == "mangadex" ->
+                                            vm.addRemote(item) { id -> onOpenManga(id) }
+                                        res.sourceId.startsWith("novel:") ->
+                                            vm.addNovelManga(res.sourceId, item) { id -> onOpenManga(id) }
+                                        else -> {
+                                            val sid = res.sourceId.removePrefix("ext:").toLongOrNull()
+                                            if (sid != null) {
+                                                vm.addExtensionManga(sid, item) { id -> onOpenManga(id) }
+                                            }
                                         }
                                     }
                                 }
@@ -506,7 +522,11 @@ private fun SourceList(
                 ) {
                     availableLangs.forEach { lang ->
                         KizunaChip(
-                            text = if (lang == "all") "all langs" else lang.uppercase(),
+                            text = when (lang) {
+                                "all" -> "all langs"
+                                "novels" -> "novels"
+                                else -> lang.uppercase()
+                            },
                             selected = langFilter == lang,
                             onClick = { langFilter = lang }
                         )
@@ -611,12 +631,16 @@ private fun SourceList(
             onDismiss = { selectedGlobal = null },
             onAdd = {
                 selectedGlobal = null
-                if (res.sourceId == "mangadex") {
-                    vm.addRemote(item) { id -> onOpenManga(id) }
-                } else {
-                    val sid = res.sourceId.removePrefix("ext:").toLongOrNull()
-                    if (sid != null) {
-                        vm.addExtensionManga(sid, item) { id -> onOpenManga(id) }
+                when {
+                    res.sourceId == "mangadex" ->
+                        vm.addRemote(item) { id -> onOpenManga(id) }
+                    res.sourceId.startsWith("novel:") ->
+                        vm.addNovelManga(res.sourceId, item) { id -> onOpenManga(id) }
+                    else -> {
+                        val sid = res.sourceId.removePrefix("ext:").toLongOrNull()
+                        if (sid != null) {
+                            vm.addExtensionManga(sid, item) { id -> onOpenManga(id) }
+                        }
                     }
                 }
             }
@@ -671,6 +695,7 @@ private fun SourceRow(
                             appIconBitmap != null -> Paper
                             entry.id == "mangadex" -> Color(0xFFFF6740)
                             entry.id == "local" -> LocalAccent.current
+                            entry.id.startsWith("novel:") -> Color(0xFF7B5CFF)
                             else -> Mist
                         }
                     )
@@ -688,6 +713,9 @@ private fun SourceRow(
                     }
                     entry.id == "local" -> {
                         Icon(Icons.Default.FolderOpen, contentDescription = "Local files", tint = Ink, modifier = Modifier.size(22.dp))
+                    }
+                    entry.id.startsWith("novel:") -> {
+                        Icon(Icons.Default.MenuBook, contentDescription = entry.name, tint = Paper, modifier = Modifier.size(22.dp))
                     }
                     entry.id == "mangadex" -> {
                         Text(
@@ -756,30 +784,37 @@ private fun SourceBrowser(
     onOpenWebView: (String, String) -> Unit
 ) {
     val extensionMode = activeSourceId.startsWith("ext:")
+    val novelMode = activeSourceId.startsWith("novel:")
+    val matchedNovel = NovelSourceRegistry.byId(activeSourceId)
     val sourceId = activeSourceId.removePrefix("ext:").toLongOrNull()
     val matchedSource = installedExts.flatMap { it.sources }.firstOrNull { it.id == sourceId }
     val sourceWebUrl = when {
         activeSourceId == "mangadex" -> "https://mangadex.org"
+        matchedNovel != null -> matchedNovel.baseUrl
         matchedSource is eu.kanade.tachiyomi.source.online.HttpSource -> matchedSource.baseUrl
         else -> null
     }
     val sourceName = when {
         activeSourceId == "mangadex" -> "MangaDex"
         activeSourceId == "local" -> "Local files"
+        matchedNovel != null -> matchedNovel.name
         else -> installedExts
             .flatMap { it.sources }
             .firstOrNull { it.id == sourceId }
             ?.name
             ?: "Source"
     }
-    val sourceLang = installedExts
-        .flatMap { it.sources }
-        .firstOrNull { it.id == sourceId }
-        ?.lang
-        ?.uppercase()
-        .orEmpty()
-    val browseState = if (extensionMode) vm.extensionBrowse.collectAsStateWithLifecycle().value else vm.browse.collectAsStateWithLifecycle().value
-    val localTitles = remember(state.library) { state.library.filter { it.source == "local" } }
+    val sourceLang = when {
+        matchedNovel != null -> "EN"
+        else -> installedExts
+            .flatMap { it.sources }
+            .firstOrNull { it.id == sourceId }
+            ?.lang
+            ?.uppercase()
+            .orEmpty()
+    }
+    val browseState = if (extensionMode || novelMode) vm.extensionBrowse.collectAsStateWithLifecycle().value else vm.browse.collectAsStateWithLifecycle().value
+    val localTitles = remember(state.library) { state.library.filter { it.source == "local" || it.source == "epub" } }
     var query by rememberSaveable(activeSourceId) { mutableStateOf("") }
     var selected by remember { mutableStateOf<RemoteManga?>(null) }
 
@@ -823,7 +858,11 @@ private fun SourceBrowser(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            if (sourceLang.isBlank()) "online source" else "$sourceLang · online source",
+                            when {
+                                novelMode -> "$sourceLang · light novel source"
+                                sourceLang.isBlank() -> "online source"
+                                else -> "$sourceLang · online source"
+                            },
                             fontFamily = SilkscreenFamily,
                             fontSize = 8.sp,
                             color = Lilac
@@ -844,9 +883,17 @@ private fun SourceBrowser(
                         accent = Mist,
                         onClick = {
                             if (query.isBlank()) {
-                                if (extensionMode) vm.loadExtensionPopular(force = true) else vm.loadPopular(force = true)
+                                when {
+                                    novelMode -> vm.browseNovel(activeSourceId, browseState.sort, "", browseState.tag)
+                                    extensionMode -> vm.loadExtensionPopular(force = true)
+                                    else -> vm.loadPopular(force = true)
+                                }
                             } else {
-                                if (extensionMode) vm.searchExtension(query) else vm.searchRemote(query)
+                                when {
+                                    novelMode -> vm.browseNovel(activeSourceId, browseState.sort, query, browseState.tag)
+                                    extensionMode -> vm.searchExtension(query)
+                                    else -> vm.searchRemote(query)
+                                }
                             }
                         }
                     )
@@ -860,7 +907,11 @@ private fun SourceBrowser(
                         leadingIcon = Icons.Default.Search,
                         modifier = Modifier.weight(1f),
                         onDone = {
-                            if (extensionMode) vm.searchExtension(query) else vm.searchRemote(query)
+                            when {
+                                novelMode -> vm.browseNovel(activeSourceId, browseState.sort, query, browseState.tag)
+                                extensionMode -> vm.searchExtension(query)
+                                else -> vm.searchRemote(query)
+                            }
                         },
                         trailing = {
                             if (query.isNotEmpty()) {
@@ -877,7 +928,11 @@ private fun SourceBrowser(
                     )
                     Spacer(Modifier.width(8.dp))
                     PixelButton("go") {
-                        if (extensionMode) vm.searchExtension(query) else vm.searchRemote(query)
+                        when {
+                            novelMode -> vm.browseNovel(activeSourceId, browseState.sort, query, browseState.tag)
+                            extensionMode -> vm.searchExtension(query)
+                            else -> vm.searchRemote(query)
+                        }
                     }
                 }
                 Spacer(Modifier.height(10.dp))
@@ -894,7 +949,11 @@ private fun SourceBrowser(
                             text = label,
                             selected = browseState.sort == key,
                             onClick = {
-                                if (extensionMode) vm.setExtensionSort(key) else vm.setRemoteSort(key)
+                                when {
+                                    novelMode -> vm.browseNovel(activeSourceId, key, query, browseState.tag)
+                                    extensionMode -> vm.setExtensionSort(key)
+                                    else -> vm.setRemoteSort(key)
+                                }
                             }
                         )
                     }
@@ -914,7 +973,14 @@ private fun SourceBrowser(
                             text = tag.lowercase(),
                             selected = activeTag,
                             onClick = {
-                                if (extensionMode) vm.toggleExtensionTag(tag) else vm.toggleRemoteTag(tag)
+                                when {
+                                    novelMode -> {
+                                        val nextTag = if (activeTag) null else tag
+                                        vm.browseNovel(activeSourceId, browseState.sort, query, nextTag)
+                                    }
+                                    extensionMode -> vm.toggleExtensionTag(tag)
+                                    else -> vm.toggleRemoteTag(tag)
+                                }
                             }
                         )
                     }
@@ -980,9 +1046,17 @@ private fun SourceBrowser(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         PixelButton("retry", icon = Icons.Default.Refresh) {
                             if (browseState.query.isBlank()) {
-                                if (extensionMode) vm.loadExtensionPopular(force = true) else vm.loadPopular(force = true)
+                                when {
+                                    novelMode -> vm.browseNovel(activeSourceId, browseState.sort, "", browseState.tag)
+                                    extensionMode -> vm.loadExtensionPopular(force = true)
+                                    else -> vm.loadPopular(force = true)
+                                }
                             } else {
-                                if (extensionMode) vm.searchExtension(browseState.query) else vm.searchRemote(browseState.query)
+                                when {
+                                    novelMode -> vm.browseNovel(activeSourceId, browseState.sort, browseState.query, browseState.tag)
+                                    extensionMode -> vm.searchExtension(browseState.query)
+                                    else -> vm.searchRemote(browseState.query)
+                                }
                             }
                         }
                         if (!sourceWebUrl.isNullOrBlank()) {
@@ -992,7 +1066,11 @@ private fun SourceBrowser(
                         }
                         PixelButton("popular", accent = Mist) {
                             query = ""
-                            if (extensionMode) vm.loadExtensionPopular(force = true) else vm.loadPopular(force = true)
+                            when {
+                                novelMode -> vm.browseNovel(activeSourceId, "popular", "", null)
+                                extensionMode -> vm.loadExtensionPopular(force = true)
+                                else -> vm.loadPopular(force = true)
+                            }
                         }
                     }
                 }
@@ -1002,12 +1080,13 @@ private fun SourceBrowser(
         itemsIndexed(browseState.items, key = { index, item -> "${item.id}#$index" }) { _, item ->
             RemoteCard(
                 item = item,
+                isNovel = novelMode,
                 onOpen = { selected = item },
                 onAdd = {
-                    if (extensionMode && sourceId != null) {
-                        vm.addExtensionManga(sourceId, item) { id -> onOpenManga(id) }
-                    } else {
-                        vm.addRemote(item) { id -> onOpenManga(id) }
+                    when {
+                        novelMode -> vm.addNovelManga(activeSourceId, item) { id -> onOpenManga(id) }
+                        extensionMode && sourceId != null -> vm.addExtensionManga(sourceId, item) { id -> onOpenManga(id) }
+                        else -> vm.addRemote(item) { id -> onOpenManga(id) }
                     }
                 }
             )
@@ -1039,7 +1118,11 @@ private fun SourceBrowser(
                         KizunaLoadingMascot(size = 56.dp)
                     } else if (!browseState.endReached) {
                         PixelButton("load more", icon = Icons.Default.Add) {
-                            if (extensionMode) vm.loadMoreExtension() else vm.loadMoreRemote()
+                            when {
+                                novelMode -> vm.loadMoreNovel(activeSourceId)
+                                extensionMode -> vm.loadMoreExtension()
+                                else -> vm.loadMoreRemote()
+                            }
                         }
                     } else {
                         Sticker("that's the whole shelf ♡", rotate = -2f)
@@ -1059,7 +1142,9 @@ private fun SourceBrowser(
             onAdd = {
                 val target = item
                 selected = null
-                if (extensionMode && sourceId != null) {
+                if (novelMode) {
+                    vm.addNovelManga(activeSourceId, target) { id -> onOpenManga(id) }
+                } else if (extensionMode && sourceId != null) {
                     vm.addExtensionManga(sourceId, target) { id -> onOpenManga(id) }
                 } else {
                     vm.addRemote(target) { id -> onOpenManga(id) }
@@ -1655,6 +1740,7 @@ private fun hostOf(url: String): String {
 @Composable
 private fun RemoteCard(
     item: RemoteManga,
+    isNovel: Boolean = false,
     modifier: Modifier = Modifier,
     onOpen: () -> Unit,
     onAdd: () -> Unit
@@ -1693,6 +1779,12 @@ private fun RemoteCard(
                                 listOf(Color.Transparent, Color.Transparent, Ink.copy(alpha = 0.92f))
                             )
                         )
+                )
+                MediaTypeBadge(
+                    isNovel = isNovel,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp)
                 )
                 Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) {
                     IconButtonPixel(

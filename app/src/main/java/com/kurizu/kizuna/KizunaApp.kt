@@ -41,6 +41,9 @@ class KizunaApp : Application(), ImageLoaderFactory {
                     if (request.header("User-Agent") == null && !extra.containsKey("user-agent")) {
                         builder.header("User-Agent", ExtensionHost.network.defaultUserAgentProvider())
                     }
+                    if (request.header("Accept") == null && !extra.containsKey("accept")) {
+                        builder.header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                    }
                     chain.proceed(builder.build())
                 }
                 .retryOnConnectionFailure(true)

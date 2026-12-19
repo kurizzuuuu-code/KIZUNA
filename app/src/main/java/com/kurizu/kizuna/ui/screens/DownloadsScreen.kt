@@ -77,7 +77,7 @@ fun DownloadsScreen(
 
     val offlineMangas = remember(state.library) {
         state.library
-            .filter { it.source == "mangadex" || it.source.startsWith("ext:") }
+            .filter { it.source == "mangadex" || it.source.startsWith("ext:") || it.source.startsWith("novel:") }
             .mapNotNull { manga ->
                 val saved = manga.readingOrderChapters.filter { it.pages.isNotEmpty() }
                 if (saved.isEmpty()) null else manga to saved

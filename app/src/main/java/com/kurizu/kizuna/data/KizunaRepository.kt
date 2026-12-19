@@ -67,6 +67,25 @@ class KizunaRepository(private val context: Context) {
             next = next.copy(settings = migratedSettings)
             changed = true
         }
+        var dedupedAny = false
+        val dedupedLibrary = next.library.map { manga ->
+            val isOnline = manga.source == "mangadex" || manga.source.startsWith("ext:") || manga.source.startsWith("novel:")
+            if (!isOnline || manga.chapters.size <= 1) {
+                manga
+            } else {
+                val cleaned = deduplicateChapters(manga.chapters)
+                if (cleaned.size != manga.chapters.size) {
+                    dedupedAny = true
+                    manga.copy(chapters = cleaned)
+                } else {
+                    manga
+                }
+            }
+        }
+        if (dedupedAny) {
+            next = next.copy(library = dedupedLibrary)
+            changed = true
+        }
         if (changed) persistNow(next)
         _state.value = next
     }
@@ -149,6 +168,9 @@ class KizunaRepository(private val context: Context) {
 
     suspend fun importCbz(uri: Uri): ImportResult = withContext(Dispatchers.IO) {
         val name = queryDisplayName(uri) ?: "imported_manga.cbz"
+        if (name.lowercase(Locale.US).endsWith(".epub")) {
+            return@withContext importEpub(uri)
+        }
         val title = cleanTitle(name)
         val manga = importCbzInternal(uri, title)
         if (manga == null) {
@@ -161,6 +183,20 @@ class KizunaRepository(private val context: Context) {
         }
     }
 
+    suspend fun importEpub(uri: Uri): ImportResult = withContext(Dispatchers.IO) {
+        val name = queryDisplayName(uri) ?: "imported_novel.epub"
+        val title = cleanTitle(name)
+        val novel = EpubImporter.importEpub(context, uri, title)
+        if (novel == null) {
+            ImportResult(failed = 1, message = "That EPUB didn't contain any readable chapters.")
+        } else if (addManga(novel)) {
+            ImportResult(added = listOf(novel))
+        } else {
+            File(context.filesDir, "library/${novel.id}").deleteRecursively()
+            ImportResult(failed = 1, message = "That light novel is already on your shelf.")
+        }
+    }
+
     suspend fun importTree(uri: Uri): ImportResult = withContext(Dispatchers.IO) {
         runCatching {
             context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -168,6 +204,7 @@ class KizunaRepository(private val context: Context) {
         val root = DocumentFile.fromTreeUri(context, uri)
             ?: return@withContext ImportResult(failed = 1, message = "I couldn't open that folder.")
         val cbzFiles = mutableListOf<DocumentFile>()
+        val epubFiles = mutableListOf<DocumentFile>()
         val imageFolders = mutableListOf<Pair<String, List<DocumentFile>>>()
 
         fun walk(dir: DocumentFile, depth: Int) {
@@ -178,6 +215,7 @@ class KizunaRepository(private val context: Context) {
                 if (name.startsWith(".")) return@forEach
                 when {
                     child.isDirectory -> walk(child, depth + 1)
+                    name.lowercase(Locale.US).endsWith(".epub") -> epubFiles += child
                     name.lowercase(Locale.US).endsWith(".cbz") ||
                         name.lowercase(Locale.US).endsWith(".zip") -> cbzFiles += child
                     isImage(name) -> images += child
@@ -191,6 +229,15 @@ class KizunaRepository(private val context: Context) {
 
         val added = mutableListOf<Manga>()
         var failed = 0
+        epubFiles.take(30).forEach { file ->
+            val novel = EpubImporter.importEpub(context, file.uri, cleanTitle(file.name ?: "Imported novel"))
+            if (novel != null) {
+                if (addManga(novel)) added += novel
+                else File(context.filesDir, "library/${novel.id}").deleteRecursively()
+            } else {
+                failed++
+            }
+        }
         cbzFiles.take(30).forEach { file ->
             val manga = importCbzInternal(file.uri, cleanTitle(file.name ?: "Imported manga"))
             if (manga != null) {
@@ -363,7 +410,7 @@ class KizunaRepository(private val context: Context) {
 
     suspend fun deleteAllImports(): Int {
         val current = _state.value
-        val imports = current.library.filter { it.source == "local" }
+        val imports = current.library.filter { it.source == "local" || it.source == "epub" }
         if (imports.isEmpty()) return 0
         val ids = imports.map { it.id }.toSet()
         withContext(Dispatchers.IO) {
@@ -560,6 +607,29 @@ class KizunaRepository(private val context: Context) {
 
     suspend fun clearHistory() = update { it.copy(history = emptyList()) }
 
+    suspend fun toggleBookmark(bookmark: Bookmark): Boolean {
+        var added = false
+        update { current ->
+            val existing = current.bookmarks.firstOrNull {
+                it.mangaId == bookmark.mangaId && it.chapterId == bookmark.chapterId && it.page == bookmark.page
+            }
+            if (existing != null) {
+                added = false
+                current.copy(bookmarks = current.bookmarks.filterNot { it.id == existing.id })
+            } else {
+                added = true
+                current.copy(bookmarks = (listOf(bookmark) + current.bookmarks).take(200))
+            }
+        }
+        return added
+    }
+
+    suspend fun removeBookmark(id: String) = update { current ->
+        current.copy(bookmarks = current.bookmarks.filterNot { it.id == id })
+    }
+
+    suspend fun clearBookmarks() = update { it.copy(bookmarks = emptyList()) }
+
     suspend fun setSettings(settings: Settings) = update { it.copy(settings = settings) }
 
     suspend fun storageBytes(): Long = withContext(Dispatchers.IO) {
@@ -605,5 +675,13 @@ class KizunaRepository(private val context: Context) {
 
     companion object {
         private val DEMO_MANGA_IDS = setOf("demo-wisteria", "demo-lab", "demo-sketchbook")
+
+        @Volatile
+        private var instance: KizunaRepository? = null
+
+        fun get(context: Context): KizunaRepository =
+            instance ?: synchronized(this) {
+                instance ?: KizunaRepository(context.applicationContext).also { instance = it }
+            }
     }
 }

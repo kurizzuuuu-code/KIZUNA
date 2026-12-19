@@ -31,9 +31,11 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
@@ -98,12 +100,15 @@ fun LibraryScreen(
     onOpenReader: (String, String) -> Unit,
     onBrowse: () -> Unit,
     onImportCbz: () -> Unit,
+    onImportEpub: () -> Unit = {},
     onImportFolder: () -> Unit,
+    onWriteNovel: () -> Unit = {},
     onDeleteMangas: (Set<String>) -> Unit,
     onDeleteDownloads: (Set<String>) -> Unit
 ) {
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
+    var typeFilter by rememberSaveable { mutableStateOf("all") }
     var filter by rememberSaveable { mutableStateOf("all") }
     var categoryFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
@@ -123,8 +128,15 @@ fun LibraryScreen(
     fun toggleSelect(mangaId: String) {
         selectedIds = if (mangaId in activeSelected) activeSelected - mangaId else activeSelected + mangaId
     }
-    val visible = remember(library, query, filter, categoryFilter, settings.librarySort, settings.librarySortAscending) {
+    val novelCount = remember(library) { library.count { it.isNovel } }
+    val mangaCount = remember(library) { library.count { !it.isNovel } }
+    val visible = remember(library, query, typeFilter, filter, categoryFilter, settings.librarySort, settings.librarySortAscending) {
         val filtered = library.filter { manga ->
+            val matchesType = when (typeFilter) {
+                "manga" -> !manga.isNovel
+                "novels" -> manga.isNovel
+                else -> true
+            }
             val matchesQuery = query.isBlank() ||
                 manga.title.contains(query, ignoreCase = true) ||
                 manga.author.contains(query, ignoreCase = true) ||
@@ -137,7 +149,7 @@ fun LibraryScreen(
                 else -> true
             }
             val matchesCategory = categoryFilter == null || categoryFilter in manga.categoryIds
-            matchesQuery && matchesFilter && matchesCategory
+            matchesType && matchesQuery && matchesFilter && matchesCategory
         }
         val base = when (settings.librarySort) {
             "title" -> filtered.sortedByDescending { it.title.lowercase() }
@@ -182,9 +194,17 @@ fun LibraryScreen(
                         expanded = menuOpen,
                         onDismissRequest = { menuOpen = false }
                     ) {
+                        ShelfMenuItem(Icons.Default.Edit, "write a novel") {
+                            menuOpen = false
+                            onWriteNovel()
+                        }
                         ShelfMenuItem(Icons.Default.InsertDriveFile, "import a cbz file") {
                             menuOpen = false
                             onImportCbz()
+                        }
+                        ShelfMenuItem(Icons.Default.MenuBook, "import an epub (light novel)") {
+                            menuOpen = false
+                            onImportEpub()
                         }
                         ShelfMenuItem(Icons.Default.FolderOpen, "import a folder") {
                             menuOpen = false
@@ -201,7 +221,7 @@ fun LibraryScreen(
                 Spacer(Modifier.height(8.dp))
                 val selectedDownloadedChapters = remember(library, activeSelected) {
                     library
-                        .filter { it.id in activeSelected && (it.source == "mangadex" || it.source.startsWith("ext:")) }
+                        .filter { it.id in activeSelected && (it.source == "mangadex" || it.source.startsWith("ext:") || it.source.startsWith("novel:")) }
                         .sumOf { m -> m.chapters.count { it.pages.isNotEmpty() } }
                 }
                 val allVisibleSelected = visible.isNotEmpty() && visible.all { it.id in activeSelected }
@@ -302,6 +322,19 @@ fun LibraryScreen(
             ) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Column {
+                        Row(
+                            Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                "all" to "all (${library.size})",
+                                "manga" to "manga ($mangaCount)",
+                                "novels" to "novels ($novelCount)"
+                            ).forEach { (key, label) ->
+                                KizunaChip(label, selected = typeFilter == key) { typeFilter = key }
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
                         Row(
                             Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)

@@ -33,7 +33,7 @@ class LibraryUpdateWorker(
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val app = applicationContext as? Application ?: return@withContext Result.success()
-        val repo = KizunaRepository(app)
+        val repo = KizunaRepository.get(app)
         val settings = repo.state.value.settings
         if (!settings.autoUpdateLibrary || settings.updateInterval == "manual") {
             return@withContext Result.success()
@@ -44,7 +44,11 @@ class LibraryUpdateWorker(
         runCatching { extManager.reloadInstalled() }
 
         val candidates = repo.state.value.library.filter { manga ->
-            val isOnline = manga.remoteId != null && (manga.source == "mangadex" || manga.source.startsWith("ext:"))
+            val isOnline = manga.remoteId != null && (
+                manga.source == "mangadex" ||
+                    manga.source.startsWith("ext:") ||
+                    manga.source.startsWith("novel:")
+                )
             if (!isOnline) return@filter false
             if (settings.updateOnlyUnread) manga.unreadCount > 0 || manga.chapters.isEmpty() else true
         }
@@ -55,10 +59,10 @@ class LibraryUpdateWorker(
 
         for (manga in candidates) {
             val found = runCatching {
-                if (manga.source.startsWith("ext:")) {
-                    refreshExtension(repo, extManager, manga)
-                } else {
-                    refreshMangaDex(repo, api, manga)
+                when {
+                    manga.source.startsWith("ext:") -> refreshExtension(repo, extManager, manga)
+                    manga.source.startsWith("novel:") -> refreshNovel(repo, manga)
+                    else -> refreshMangaDex(repo, api, manga)
                 }
             }.getOrDefault(0)
             if (found > 0) {
@@ -78,35 +82,23 @@ class LibraryUpdateWorker(
         val remoteId = manga.remoteId ?: return 0
         val remoteChapters = api.chapters(remoteId)
         if (remoteChapters.isEmpty()) return 0
-        val existingByRemote = manga.chapters.filter { it.remoteId != null }.associateBy { it.remoteId }
-        val merged = remoteChapters.map { rc ->
-            val old = existingByRemote[rc.id]
-            if (old != null) {
-                old.copy(
-                    title = rc.title.ifBlank { "Chapter ${rc.number}" },
-                    number = rc.number,
-                    pageCountHint = rc.pages
-                )
-            } else {
-                Chapter(
-                    id = "mdx-${rc.id}",
-                    title = rc.title.ifBlank { "Chapter ${rc.number}" },
-                    number = rc.number,
-                    pageCountHint = rc.pages,
-                    remoteId = rc.id,
-                    addedAt = parseDate(rc.publishedAt)
-                )
-            }
+        val latest = repo.state.value.library.firstOrNull { it.id == manga.id } ?: manga
+        val incoming = remoteChapters.map { rc ->
+            Chapter(
+                id = "mdx-${rc.id}",
+                title = rc.title.ifBlank { "Chapter ${rc.number}" },
+                number = rc.number,
+                pageCountHint = rc.pages,
+                remoteId = rc.id,
+                addedAt = parseDate(rc.publishedAt)
+            )
         }
-        val remoteIds = remoteChapters.map { it.id }.toSet()
-        val kept = manga.chapters.filter { it.remoteId != null && it.remoteId !in remoteIds }
-        val finalChapters = merged + kept
-        val addedCount = remoteChapters.count { rc -> manga.chapters.none { it.remoteId == rc.id } }
-        if (addedCount > 0) {
+        val (finalChapters, addedCount) = mergeRemoteChapters(latest.chapters, incoming)
+        if (addedCount > 0 || finalChapters.size != latest.chapters.size) {
             repo.replaceManga(
-                manga.copy(
+                latest.copy(
                     chapters = finalChapters,
-                    latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: manga.latestAt
+                    latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: latest.latestAt
                 )
             )
         }
@@ -121,36 +113,59 @@ class LibraryUpdateWorker(
             title = manga.title
         }
         val update = source.getMangaUpdate(smanga, emptyList(), false, true)
-        val existingByRemote = manga.chapters.filter { it.remoteId != null }.associateBy { it.remoteId }
-        val merged = update.chapters.map { sch ->
-            val old = existingByRemote[sch.url]
+        if (update.chapters.isEmpty()) return 0
+        val latest = repo.state.value.library.firstOrNull { it.id == manga.id } ?: manga
+        val incoming = update.chapters.map { sch ->
             val num = if (sch.chapter_number >= 0f) sch.chapter_number.toString().removeSuffix(".0")
-            else extractChapterNumber(sch.name) ?: old?.number.orEmpty()
-            if (old != null) {
-                old.copy(title = sch.name, number = num)
-            } else {
-                val ts = if (sch.date_upload <= 0L) System.currentTimeMillis()
-                else if (sch.date_upload > 1_000_000_000_000L) sch.date_upload else sch.date_upload * 1000L
-                Chapter(
-                    id = "ext-${source.id}-${sch.url.hashCode().toUInt()}",
-                    title = sch.name,
-                    number = num,
-                    pages = emptyList(),
-                    pageCountHint = 0,
-                    remoteId = sch.url,
-                    addedAt = ts
-                )
-            }
+            else extractChapterNumber(sch.name).orEmpty()
+            val ts = if (sch.date_upload <= 0L) System.currentTimeMillis()
+            else if (sch.date_upload > 1_000_000_000_000L) sch.date_upload else sch.date_upload * 1000L
+            Chapter(
+                id = "ext-${source.id}-${sch.url.hashCode().toUInt()}",
+                title = sch.name,
+                number = num,
+                pages = emptyList(),
+                pageCountHint = 0,
+                remoteId = sch.url,
+                addedAt = ts
+            )
         }
-        val remoteIds = update.chapters.map { it.url }.toSet()
-        val kept = manga.chapters.filter { it.remoteId != null && it.remoteId !in remoteIds }
-        val finalChapters = (merged + kept).distinctBy { it.id }
-        val addedCount = update.chapters.count { rc -> manga.chapters.none { it.remoteId == rc.url } }
-        if (addedCount > 0) {
+        val (finalChapters, addedCount) = mergeRemoteChapters(latest.chapters, incoming)
+        if (addedCount > 0 || finalChapters.size != latest.chapters.size) {
             repo.replaceManga(
-                manga.copy(
+                latest.copy(
                     chapters = finalChapters,
-                    latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: manga.latestAt
+                    latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: latest.latestAt
+                )
+            )
+        }
+        return addedCount
+    }
+
+    private suspend fun refreshNovel(repo: KizunaRepository, manga: Manga): Int {
+        val source = NovelSourceRegistry.byId(manga.source) ?: return 0
+        val remoteId = manga.remoteId ?: return 0
+        val detail = source.fetchDetail(remoteId)
+        if (detail.chapters.isEmpty()) return 0
+        val latest = repo.state.value.library.firstOrNull { it.id == manga.id } ?: manga
+        val now = System.currentTimeMillis()
+        val incoming = detail.chapters.mapIndexed { idx, ch ->
+            Chapter(
+                id = "nov-${source.id}-${ch.url.hashCode().toUInt()}",
+                title = ch.title,
+                number = ch.number,
+                pages = emptyList(),
+                pageCountHint = 0,
+                remoteId = ch.url,
+                addedAt = now + idx
+            )
+        }
+        val (finalChapters, addedCount) = mergeRemoteChapters(latest.chapters, incoming)
+        if (addedCount > 0 || finalChapters.size != latest.chapters.size) {
+            repo.replaceManga(
+                latest.copy(
+                    chapters = finalChapters,
+                    latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: latest.latestAt
                 )
             )
         }

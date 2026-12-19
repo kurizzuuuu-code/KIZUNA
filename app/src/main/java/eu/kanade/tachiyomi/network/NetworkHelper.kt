@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.network
 
 import android.content.Context
 import android.os.Build
+import android.webkit.WebSettings
 import com.kurizu.kizuna.BuildConfig
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UncaughtExceptionInterceptor
@@ -42,6 +43,12 @@ class NetworkHelper(val context: Context) {
     val cloudflareClient: OkHttpClient
         get() = client
 
-    fun defaultUserAgentProvider(): String =
-        "Kizuna/${BuildConfig.VERSION_NAME} (Android ${Build.VERSION.RELEASE}; ${Build.MODEL})"
+    private val cachedUserAgent: String by lazy {
+        runCatching { WebSettings.getDefaultUserAgent(context) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE ?: "13"}; ${Build.MODEL ?: "Mobile"}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+    }
+
+    fun defaultUserAgentProvider(): String = cachedUserAgent
 }

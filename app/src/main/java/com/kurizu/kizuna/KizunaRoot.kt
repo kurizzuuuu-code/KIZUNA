@@ -51,15 +51,20 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.kurizu.kizuna.ui.components.KizunaBackground
+import com.kurizu.kizuna.ui.components.KizunaLoadingMascot
 import com.kurizu.kizuna.ui.components.KizunaTaskbar
 import com.kurizu.kizuna.ui.components.LoadingOverlay
 import com.kurizu.kizuna.ui.components.PixelButton
+import com.kurizu.kizuna.ui.components.PixelProgress
+import com.kurizu.kizuna.ui.components.WindowCard
 import com.kurizu.kizuna.ui.screens.BrowseScreen
 import com.kurizu.kizuna.ui.screens.DetailScreen
 import com.kurizu.kizuna.ui.screens.DownloadsScreen
 import com.kurizu.kizuna.ui.screens.HistoryScreen
 import com.kurizu.kizuna.ui.screens.LibraryScreen
 import com.kurizu.kizuna.ui.screens.MoreScreen
+import com.kurizu.kizuna.ui.screens.NewNovelDialog
+import com.kurizu.kizuna.ui.screens.NovelWriterScreen
 import com.kurizu.kizuna.ui.screens.ReaderScreen
 import com.kurizu.kizuna.ui.screens.UpdatesScreen
 import com.kurizu.kizuna.ui.screens.WebViewScreen
@@ -82,6 +87,8 @@ fun KizunaRoot(vm: KizunaViewModel) {
     val busy by vm.busy.collectAsStateWithLifecycle()
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val storage by vm.storage.collectAsStateWithLifecycle()
+    val appUpdate by vm.appUpdate.collectAsStateWithLifecycle()
+    val appUpdateProgress by vm.appUpdateProgress.collectAsStateWithLifecycle()
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route
@@ -91,6 +98,7 @@ fun KizunaRoot(vm: KizunaViewModel) {
 
     var toast by remember { mutableStateOf<String?>(null) }
     var showExitDialog by remember { mutableStateOf(false) }
+    var showNewNovelDialog by remember { mutableStateOf(false) }
     var showLaunchSplash by rememberSaveable { mutableStateOf(true) }
 
     LaunchedEffect(showLaunchSplash) {
@@ -117,6 +125,9 @@ fun KizunaRoot(vm: KizunaViewModel) {
     val cbzPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let { vm.importCbz(it) }
     }
+    val epubPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { vm.importEpub(it) }
+    }
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         uri?.let { vm.importTree(it) }
     }
@@ -139,6 +150,9 @@ fun KizunaRoot(vm: KizunaViewModel) {
 
     fun openReader(mangaId: String, chapterId: String) =
         nav.navigate("reader/$mangaId/$chapterId")
+
+    fun openWriter(mangaId: String, chapterId: String) =
+        nav.navigate("writer/$mangaId/$chapterId")
 
     fun openWebView(url: String, title: String = "webview") {
         val encUrl = android.net.Uri.encode(url)
@@ -173,7 +187,17 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                         )
                                     )
                                 },
+                                onImportEpub = {
+                                    epubPicker.launch(
+                                        arrayOf(
+                                            "application/epub+zip",
+                                            "application/octet-stream",
+                                            "*/*"
+                                        )
+                                    )
+                                },
                                 onImportFolder = { folderPicker.launch(null) },
+                                onWriteNovel = { showNewNovelDialog = true },
                                 onDeleteMangas = { ids -> vm.deleteMangas(ids) },
                                 onDeleteDownloads = { ids -> vm.deleteDownloadsForMangas(ids) }
                             )
@@ -228,6 +252,7 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                     vm.setBrowseTab("extensions")
                                     goTab("browse")
                                 },
+                                onOpenReader = ::openReader,
                                 vm = vm
                             )
                         }
@@ -240,6 +265,7 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                 mangaId = backEntry.arguments?.getString("mangaId").orEmpty(),
                                 onBack = { nav.popBackStack() },
                                 onOpenReader = ::openReader,
+                                onOpenWriter = ::openWriter,
                                 onSearchTag = { tag ->
                                     vm.searchTagAcrossSources(tag)
                                     goTab("browse")
@@ -279,7 +305,24 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                         popUpTo("reader/{mangaId}/{chapterId}") { inclusive = true }
                                         launchSingleTop = true
                                     }
-                                }
+                                },
+                                onOpenWriter = ::openWriter
+                            )
+                        }
+                        composable(
+                            "writer/{mangaId}/{chapterId}",
+                            arguments = listOf(
+                                navArgument("mangaId") { type = NavType.StringType },
+                                navArgument("chapterId") { type = NavType.StringType }
+                            )
+                        ) { backEntry ->
+                            NovelWriterScreen(
+                                mangaId = backEntry.arguments?.getString("mangaId").orEmpty(),
+                                initialChapterId = backEntry.arguments?.getString("chapterId").orEmpty(),
+                                state = state,
+                                vm = vm,
+                                onBack = { nav.popBackStack() },
+                                onPreviewReader = ::openReader
                             )
                         }
                     }
@@ -334,6 +377,133 @@ fun KizunaRoot(vm: KizunaViewModel) {
 
         if (busy != null) {
             LoadingOverlay(message = busy.orEmpty())
+        }
+
+        appUpdate?.let { update ->
+            val palette = LocalKizunaPalette.current
+            androidx.compose.ui.window.Dialog(
+                onDismissRequest = { if (appUpdateProgress == null) vm.dismissAppUpdate() },
+                properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    WindowCard(
+                        title = "update.exe",
+                        badge = "v${update.version}",
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            KizunaLoadingMascot(size = 86.dp, showBar = false)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "psst~ kizuna v${update.version} just dropped! ♡",
+                                fontFamily = QuicksandFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = palette.cardText
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "your shelf, novels & downloads stay completely safe ✨",
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 7.sp,
+                                color = PinkHot
+                            )
+                            if (update.releaseNotes.isNotBlank()) {
+                                Spacer(Modifier.height(10.dp))
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(palette.chipBg)
+                                        .border(1.5.dp, palette.border, RoundedCornerShape(10.dp))
+                                        .padding(10.dp)
+                                ) {
+                                    Text(
+                                        update.releaseNotes.take(420),
+                                        fontFamily = QuicksandFamily,
+                                        fontSize = 12.sp,
+                                        lineHeight = 17.sp,
+                                        color = palette.cardTextSoft
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            if (appUpdateProgress != null) {
+                                val pct = ((appUpdateProgress ?: 0f) * 100).toInt()
+                                PixelProgress(appUpdateProgress ?: 0f, height = 12.dp)
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "downloading kizuna v${update.version}... $pct%",
+                                    fontFamily = SilkscreenFamily,
+                                    fontSize = 8.sp,
+                                    color = palette.cardTextSoft
+                                )
+                            } else {
+                                PixelButton(
+                                    text = if (update.apkUrl.isNotBlank()) "update now ♡" else "open release ♡",
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    vm.downloadAndInstallAppUpdate()
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    TextButton(
+                                        onClick = { vm.dismissAppUpdate(skipVersion = true) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            "skip v${update.version}",
+                                            fontFamily = SilkscreenFamily,
+                                            fontSize = 8.sp,
+                                            color = palette.cardTextSoft
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { vm.dismissAppUpdate(skipVersion = false) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            "later",
+                                            fontFamily = SilkscreenFamily,
+                                            fontSize = 8.sp,
+                                            color = PinkHot
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showNewNovelDialog) {
+            NewNovelDialog(
+                onDismiss = { showNewNovelDialog = false },
+                onCreate = { title, author, desc, tags, coverUri ->
+                    showNewNovelDialog = false
+                    vm.createStudioNovel(
+                        title = title,
+                        author = author,
+                        description = desc,
+                        tags = tags,
+                        coverUri = coverUri
+                    ) { mId, cId ->
+                        openWriter(mId, cId)
+                    }
+                }
+            )
         }
 
         AnimatedVisibility(

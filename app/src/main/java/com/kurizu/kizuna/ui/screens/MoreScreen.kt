@@ -23,6 +23,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
@@ -95,12 +97,14 @@ fun MoreScreen(
     onBackup: () -> Unit,
     onRestore: () -> Unit,
     onOpenExtensions: () -> Unit,
+    onOpenReader: (String, String) -> Unit = { _, _ -> },
     vm: KizunaViewModel
 ) {
     val palette = LocalKizunaPalette.current
     val settings = state.settings
     val installedExts by vm.installedExtensions.collectAsStateWithLifecycle()
     val availableExts by vm.availableExtensions.collectAsStateWithLifecycle()
+    val checkingAppUpdate by vm.checkingAppUpdate.collectAsStateWithLifecycle()
     var confirmDeleteImports by remember { mutableStateOf(false) }
     var confirmRestore by remember { mutableStateOf(false) }
     var renameCategory by remember { mutableStateOf<Category?>(null) }
@@ -126,6 +130,179 @@ fun MoreScreen(
     ) {
         item {
             ScreenHeader(title = "settings", subtitle = "everything, mihon-style")
+        }
+
+        item {
+            val totalManga = remember(state.library) { state.library.count { !it.isNovel } }
+            val totalNovels = remember(state.library) { state.library.count { it.isNovel } }
+            val chaptersRead = remember(state.library) { state.library.sumOf { it.readCount } }
+            val readingStreak = remember(state.history) {
+                if (state.history.isEmpty()) 0 else {
+                    val cal = java.util.Calendar.getInstance()
+                    fun dayKey(ts: Long): Int {
+                        cal.timeInMillis = ts
+                        return cal.get(java.util.Calendar.YEAR) * 1000 + cal.get(java.util.Calendar.DAY_OF_YEAR)
+                    }
+                    val days = state.history.map { dayKey(it.at) }.toSet()
+                    val today = dayKey(System.currentTimeMillis())
+                    val start = if (today in days) today else today - 1
+                    var streak = 0
+                    var cursor = start
+                    while (cursor in days) {
+                        streak++
+                        cursor--
+                    }
+                    streak
+                }
+            }
+            val topGenres = remember(state.library) {
+                state.library
+                    .flatMap { it.tags }
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() && !it.equals("Light Novel", true) && !it.equals("Original", true) }
+                    .groupingBy { it }
+                    .eachCount()
+                    .entries
+                    .sortedByDescending { it.value }
+                    .take(4)
+            }
+            WindowCard(
+                title = "reading.stats",
+                badge = if (readingStreak > 0) "$readingStreak d streak" else "${state.library.size} titles",
+                titleIcon = Icons.Default.BarChart,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StatTile(label = "manga", value = "$totalManga", modifier = Modifier.weight(1f))
+                    StatTile(label = "novels", value = "$totalNovels", modifier = Modifier.weight(1f))
+                    StatTile(label = "ch read", value = "$chaptersRead", modifier = Modifier.weight(1f))
+                    StatTile(label = "saved", value = "${state.bookmarks.size}", modifier = Modifier.weight(1f))
+                }
+                if (topGenres.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "top genres",
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 7.sp,
+                        color = palette.cardTextSoft
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    val maxCount = topGenres.first().value.coerceAtLeast(1)
+                    topGenres.forEach { (genre, count) ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                genre,
+                                fontFamily = QuicksandFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                color = palette.cardText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.width(86.dp)
+                            )
+                            PixelProgress(
+                                progress = count.toFloat() / maxCount,
+                                height = 8.dp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "$count",
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 7.sp,
+                                color = Orchid
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            WindowCard(
+                title = "bookmarks.txt",
+                badge = "${state.bookmarks.size}",
+                titleIcon = Icons.Default.Bookmark,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (state.bookmarks.isEmpty()) {
+                    Text(
+                        "Tap the bookmark icon inside the Manga or Novel reader to save favorite pages and quotes here.",
+                        fontFamily = QuicksandFamily,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = palette.cardTextSoft
+                    )
+                } else {
+                    state.bookmarks.take(12).forEach { bm ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(palette.chipBg)
+                                .border(1.5.dp, palette.border, RoundedCornerShape(9.dp))
+                                .clickable { onOpenReader(bm.mangaId, bm.chapterId) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    bm.mangaTitle,
+                                    fontFamily = QuicksandFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = palette.cardText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "${bm.chapterTitle} · ${if (bm.isNovel) "¶${bm.page + 1}" else "p.${bm.page + 1}"}",
+                                    fontFamily = SilkscreenFamily,
+                                    fontSize = 7.sp,
+                                    color = Orchid,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (bm.snippet.isNotBlank()) {
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        "“${bm.snippet}”",
+                                        fontFamily = QuicksandFamily,
+                                        fontSize = 11.sp,
+                                        color = palette.cardTextSoft,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            IconButtonPixel(
+                                icon = Icons.Default.Delete,
+                                contentDescription = "Remove bookmark",
+                                accent = Mist,
+                                size = 28.dp
+                            ) {
+                                vm.removeBookmark(bm.id)
+                            }
+                        }
+                    }
+                    if (state.bookmarks.size > 1) {
+                        Spacer(Modifier.height(6.dp))
+                        PixelButton("clear bookmarks", accent = Mist, modifier = Modifier.fillMaxWidth()) {
+                            vm.clearBookmarks()
+                        }
+                    }
+                }
+            }
         }
 
         item {
@@ -171,6 +348,31 @@ fun MoreScreen(
                     lineHeight = 18.sp,
                     color = palette.cardTextSoft
                 )
+                Spacer(Modifier.height(10.dp))
+                val currentVer = com.kurizu.kizuna.data.AppUpdater.normalizeVersion(com.kurizu.kizuna.BuildConfig.VERSION_NAME)
+                Text(
+                    "installed: kizuna v$currentVer · auto-checks GitHub Releases",
+                    fontFamily = SilkscreenFamily,
+                    fontSize = 7.sp,
+                    color = Orchid
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PixelButton(
+                        text = if (checkingAppUpdate) "checking..." else "check updates",
+                        icon = Icons.Default.Refresh,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        vm.checkForAppUpdate(silent = false)
+                    }
+                    PixelButton(
+                        text = "preview alert ♡",
+                        accent = Mist,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        vm.previewMascotUpdateNotification()
+                    }
+                }
             }
         }
 
@@ -184,7 +386,7 @@ fun MoreScreen(
             ) {
                 SettingLabel("theme")
                 ChipRow(
-                    options = listOf("light" to "light", "dark" to "dark"),
+                    options = listOf("light" to "light", "dark" to "dark", "pink" to "pink"),
                     selected = settings.themeMode,
                     onSelect = { value -> vm.updateSettings { it.copy(themeMode = value) } }
                 )
@@ -1000,5 +1202,37 @@ private fun AccentDot(
         if (selected) {
             Icon(Icons.Default.Check, contentDescription = name, tint = Ink, modifier = Modifier.size(18.dp))
         }
+    }
+}
+
+@Composable
+private fun StatTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalKizunaPalette.current
+    Column(
+        modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.chipBg)
+            .border(1.5.dp, palette.border, RoundedCornerShape(10.dp))
+            .padding(vertical = 8.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            value,
+            fontFamily = ChangoFamily,
+            fontSize = 18.sp,
+            color = palette.cardText,
+            maxLines = 1
+        )
+        Text(
+            label,
+            fontFamily = SilkscreenFamily,
+            fontSize = 6.sp,
+            color = Orchid,
+            maxLines = 1
+        )
     }
 }

@@ -119,6 +119,7 @@ fun WebViewScreen(
                     val cm = CookieManager.getInstance()
                     cm.setAcceptCookie(true)
                     cm.setAcceptThirdPartyCookies(this, true)
+                    settings.userAgentString = ExtensionHost.network.defaultUserAgentProvider()
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.databaseEnabled = true

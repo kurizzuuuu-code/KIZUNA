@@ -11,6 +11,7 @@ import com.kurizu.kizuna.data.KizunaRepository
 import com.kurizu.kizuna.data.LibraryUpdateWorker
 import com.kurizu.kizuna.data.Manga
 import com.kurizu.kizuna.data.MangaDexApi
+import com.kurizu.kizuna.data.NovelSourceRegistry
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.SManga
@@ -94,7 +95,7 @@ data class DownloadProgress(
 
 class KizunaViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val repo = KizunaRepository(app)
+    private val repo = KizunaRepository.get(app)
     private val api = MangaDexApi()
     val extensionManager = ExtensionManager(app)
 
@@ -151,6 +152,13 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     private val _storage = MutableStateFlow(0L)
     val storage = _storage.asStateFlow()
 
+    private val _appUpdate = MutableStateFlow<com.kurizu.kizuna.data.AppUpdateInfo?>(null)
+    val appUpdate = _appUpdate.asStateFlow()
+    private val _appUpdateProgress = MutableStateFlow<Float?>(null)
+    val appUpdateProgress = _appUpdateProgress.asStateFlow()
+    private val _checkingAppUpdate = MutableStateFlow(false)
+    val checkingAppUpdate = _checkingAppUpdate.asStateFlow()
+
     private val remotePageCache = object : LinkedHashMap<String, List<String>>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean =
             size > 12
@@ -175,6 +183,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             registerLibraryCoverHeaders()
             LibraryUpdateWorker.schedule(getApplication(), state.value.settings)
             maybeAutoUpdate()
+            checkForAppUpdate(silent = true)
         }
     }
 
@@ -182,6 +191,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         val remote = manga.remoteId?.takeIf { it.isNotBlank() } ?: return null
         return when {
             manga.source == "mangadex" -> "https://mangadex.org/title/$remote"
+            manga.source.startsWith("novel:") -> remote
             manga.source.startsWith("ext:") -> {
                 val sid = manga.source.removePrefix("ext:").toLongOrNull() ?: return null
                 val http = extensionManager.sourceById(sid) as? eu.kanade.tachiyomi.source.online.HttpSource ?: return null
@@ -203,10 +213,23 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     private fun registerLibraryCoverHeaders() {
         val sourcesById = extensionManager.allSources().associateBy { it.id }
         state.value.library.forEach { manga ->
-            if (manga.source.startsWith("ext:") && manga.cover.startsWith("http")) {
-                val id = manga.source.removePrefix("ext:").toLongOrNull() ?: return@forEach
-                val httpSource = sourcesById[id] as? eu.kanade.tachiyomi.source.online.HttpSource ?: return@forEach
-                ImageHeaders.register(manga.cover, httpSource.headers)
+            if (!manga.cover.startsWith("http")) return@forEach
+            when {
+                manga.source.startsWith("ext:") -> {
+                    val id = manga.source.removePrefix("ext:").toLongOrNull() ?: return@forEach
+                    val httpSource = sourcesById[id] as? eu.kanade.tachiyomi.source.online.HttpSource ?: return@forEach
+                    ImageHeaders.register(manga.cover, httpSource.headers)
+                }
+                manga.source.startsWith("novel:") -> {
+                    val ns = NovelSourceRegistry.byId(manga.source) ?: return@forEach
+                    ImageHeaders.register(
+                        manga.cover,
+                        okhttp3.Headers.headersOf(
+                            "Referer", "${ns.baseUrl}/",
+                            "User-Agent", eu.kanade.tachiyomi.ExtensionHost.network.defaultUserAgentProvider()
+                        )
+                    )
+                }
             }
         }
     }
@@ -242,6 +265,26 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     _message.emit("Added “${manga.title}” · $pages pages")
                 } else {
                     _message.emit(result.message ?: "That import didn't work.")
+                }
+            } catch (t: Throwable) {
+                _message.emit(friendlyError(t))
+            } finally {
+                _busy.value = null
+                refreshStorage()
+            }
+        }
+    }
+
+    fun importEpub(uri: Uri) {
+        viewModelScope.launch {
+            _busy.value = "unpacking your light novel..."
+            try {
+                val result = repo.importEpub(uri)
+                if (result.added.isNotEmpty()) {
+                    val novel = result.added.first()
+                    _message.emit("Added “${novel.title}” · ${novel.chapters.size} chapters")
+                } else {
+                    _message.emit(result.message ?: "That EPUB couldn't be imported.")
                 }
             } catch (t: Throwable) {
                 _message.emit(friendlyError(t))
@@ -297,7 +340,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             var totalChapters = 0
             var touchedMangas = 0
             val targets = state.value.library.filter {
-                it.id in mangaIds && (it.source == "mangadex" || it.source.startsWith("ext:"))
+                it.id in mangaIds && (it.source == "mangadex" || it.source.startsWith("ext:") || it.source.startsWith("novel:"))
             }
             for (manga in targets) {
                 val count = manga.chapters.count { it.pages.isNotEmpty() }
@@ -370,7 +413,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 val chapter = manga?.chapters?.firstOrNull { it.id == chapterId }
                 if (manga != null && chapter != null &&
                     chapter.pages.isNotEmpty() &&
-                    (manga.source == "mangadex" || manga.source.startsWith("ext:"))
+                    (manga.source == "mangadex" || manga.source.startsWith("ext:") || manga.source.startsWith("novel:"))
                 ) {
                     withContext(Dispatchers.IO) {
                         File(getApplication<Application>().filesDir, "library/$mangaId/offline/$chapterId").deleteRecursively()
@@ -617,6 +660,10 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             refreshExtensionManga(mangaId, showOverlay)
             return
         }
+        if (manga.source.startsWith("novel:")) {
+            refreshNovelManga(mangaId, showOverlay)
+            return
+        }
         if (manga.remoteId == null) return
         viewModelScope.launch {
             _refreshing.value = true
@@ -661,42 +708,80 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             title = manga.title
         }
         val update = withContext(Dispatchers.IO) { source.getMangaUpdate(smanga, emptyList(), false, true) }
-        val existingByRemote = manga.chapters.filter { it.remoteId != null }.associateBy { it.remoteId }
-        val merged = update.chapters.map { sch ->
-            val old = existingByRemote[sch.url]
-            if (old != null) {
-                old.copy(
-                    title = sch.name,
-                    number = chapterNumberFor(sch, old.number)
-                )
-            } else {
-                Chapter(
-                    id = "ext-${source.id}-${sch.url.hashCode().toUInt()}",
-                    title = sch.name,
-                    number = chapterNumberFor(sch, ""),
-                    pages = emptyList(),
-                    pageCountHint = 0,
-                    remoteId = sch.url,
-                    addedAt = normalizeDate(sch.date_upload)
-                )
-            }
+        if (update.chapters.isEmpty()) return 0
+        val latest = state.value.library.firstOrNull { it.id == manga.id } ?: manga
+        val incoming = update.chapters.map { sch ->
+            Chapter(
+                id = "ext-${source.id}-${sch.url.hashCode().toUInt()}",
+                title = sch.name,
+                number = chapterNumberFor(sch, ""),
+                pages = emptyList(),
+                pageCountHint = 0,
+                remoteId = sch.url,
+                addedAt = normalizeDate(sch.date_upload)
+            )
         }
-        val remoteIds = update.chapters.map { it.url }.toSet()
-        val kept = manga.chapters.filter { it.remoteId != null && it.remoteId !in remoteIds }
-        val finalChapters = (merged + kept).distinctBy { it.id }
+        val (finalChapters, addedCount) = com.kurizu.kizuna.data.mergeRemoteChapters(latest.chapters, incoming)
         repo.replaceManga(
-            manga.copy(
+            latest.copy(
                 chapters = finalChapters,
-                latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: manga.latestAt
+                latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: latest.latestAt
             )
         )
-        return update.chapters.count { rc -> manga.chapters.none { it.remoteId == rc.url } }
+        return addedCount
+    }
+
+    private fun refreshNovelManga(mangaId: String, showOverlay: Boolean = false) {
+        val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return
+        viewModelScope.launch {
+            _refreshing.value = true
+            if (showOverlay) _busy.value = "checking for new chapters..."
+            try {
+                val newCount = refreshNovelInternal(manga)
+                _message.emit(if (newCount > 0) "Found $newCount new chapter${if (newCount == 1) "" else "s"} ♡" else "You're up to date.")
+            } catch (t: Throwable) {
+                _message.emit(friendlyError(t))
+            } finally {
+                _refreshing.value = false
+                if (showOverlay) _busy.value = null
+            }
+        }
+    }
+
+    private suspend fun refreshNovelInternal(manga: Manga): Int {
+        val source = NovelSourceRegistry.byId(manga.source) ?: return 0
+        val novelUrl = manga.remoteId ?: return 0
+        val detail = withContext(Dispatchers.IO) { source.fetchDetail(novelUrl) }
+        if (detail.chapters.isEmpty()) return 0
+        val latest = state.value.library.firstOrNull { it.id == manga.id } ?: manga
+        val now = System.currentTimeMillis()
+        val incoming = detail.chapters.mapIndexed { idx, ch ->
+            Chapter(
+                id = "nov-${source.id}-${ch.url.hashCode().toUInt()}",
+                title = ch.title,
+                number = ch.number,
+                pages = emptyList(),
+                pageCountHint = 0,
+                remoteId = ch.url,
+                addedAt = now + idx
+            )
+        }
+        val (finalChapters, addedCount) = com.kurizu.kizuna.data.mergeRemoteChapters(latest.chapters, incoming)
+        repo.replaceManga(
+            latest.copy(
+                chapters = finalChapters,
+                latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: latest.latestAt
+            )
+        )
+        return addedCount
     }
 
     fun refreshAllRemote(silent: Boolean = false, showOverlay: Boolean = false) {
         viewModelScope.launch {
+            val onlyUnread = silent && state.value.settings.updateOnlyUnread
             val remotes = state.value.library.filter {
-                it.remoteId != null && (it.source == "mangadex" || it.source.startsWith("ext:"))
+                val isOnline = it.remoteId != null && (it.source == "mangadex" || it.source.startsWith("ext:") || it.source.startsWith("novel:"))
+                isOnline && (!onlyUnread || it.unreadCount > 0 || it.chapters.isEmpty())
             }
             if (remotes.isEmpty()) {
                 if (!silent) _message.emit("No online titles yet — add one from Browse.")
@@ -709,8 +794,11 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 remotes.forEach { manga ->
                     runCatching {
-                        if (manga.source.startsWith("ext:")) refreshExtensionInternal(manga)
-                        else refreshMangaInternal(manga)
+                        when {
+                            manga.source.startsWith("ext:") -> refreshExtensionInternal(manga)
+                            manga.source.startsWith("novel:") -> refreshNovelInternal(manga)
+                            else -> refreshMangaInternal(manga)
+                        }
                     }
                         .onSuccess { newChapters += it }
                         .onFailure { failures++ }
@@ -736,39 +824,27 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun refreshMangaInternal(manga: Manga): Int {
         val remoteId = manga.remoteId ?: return 0
-        val latest = state.value.library.firstOrNull { it.id == manga.id } ?: manga
         val remoteChapters = api.chapters(remoteId)
         if (remoteChapters.isEmpty()) return 0
-        val existingByRemote = latest.chapters.filter { it.remoteId != null }.associateBy { it.remoteId }
-        val merged = remoteChapters.map { remoteChapter ->
-            val old = existingByRemote[remoteChapter.id]
-            if (old != null) {
-                old.copy(
-                    title = remoteChapter.title.ifBlank { "Chapter ${remoteChapter.number}" },
-                    number = remoteChapter.number,
-                    pageCountHint = remoteChapter.pages
-                )
-            } else {
-                Chapter(
-                    id = "mdx-${remoteChapter.id}",
-                    title = remoteChapter.title.ifBlank { "Chapter ${remoteChapter.number}" },
-                    number = remoteChapter.number,
-                    pageCountHint = remoteChapter.pages,
-                    remoteId = remoteChapter.id,
-                    addedAt = parseDate(remoteChapter.publishedAt)
-                )
-            }
+        val latest = state.value.library.firstOrNull { it.id == manga.id } ?: manga
+        val incoming = remoteChapters.map { remoteChapter ->
+            Chapter(
+                id = "mdx-${remoteChapter.id}",
+                title = remoteChapter.title.ifBlank { "Chapter ${remoteChapter.number}" },
+                number = remoteChapter.number,
+                pageCountHint = remoteChapter.pages,
+                remoteId = remoteChapter.id,
+                addedAt = parseDate(remoteChapter.publishedAt)
+            )
         }
-        val remoteIds = remoteChapters.map { it.id }.toSet()
-        val kept = latest.chapters.filter { it.remoteId != null && it.remoteId !in remoteIds }
-        val finalChapters = merged + kept
+        val (finalChapters, addedCount) = com.kurizu.kizuna.data.mergeRemoteChapters(latest.chapters, incoming)
         repo.replaceManga(
             latest.copy(
                 chapters = finalChapters,
                 latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: latest.latestAt
             )
         )
-        return remoteChapters.count { rc -> latest.chapters.none { it.remoteId == rc.id } }
+        return addedCount
     }
 
     fun downloadChapter(mangaId: String, chapterId: String) {
@@ -796,7 +872,11 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     fun downloadAllChapters(mangaId: String) {
         val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return
         val targets = manga.readingOrderChapters.filter { ch ->
-            ch.pages.isEmpty() && ((manga.source == "mangadex" && ch.remoteId != null) || manga.source.startsWith("ext:"))
+            ch.pages.isEmpty() && (
+                (manga.source == "mangadex" && ch.remoteId != null) ||
+                    manga.source.startsWith("ext:") ||
+                    (manga.source.startsWith("novel:") && ch.remoteId != null)
+                )
         }
         if (targets.isEmpty()) {
             _message.tryEmit("All chapters are already saved offline.")
@@ -899,7 +979,9 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteAllDownloads() {
         viewModelScope.launch {
             var total = 0
-            val onlineMangas = state.value.library.filter { it.source == "mangadex" || it.source.startsWith("ext:") }
+            val onlineMangas = state.value.library.filter {
+                it.source == "mangadex" || it.source.startsWith("ext:") || it.source.startsWith("novel:")
+            }
             for (manga in onlineMangas) {
                 val count = manga.chapters.count { it.pages.isNotEmpty() }
                 if (count > 0) {
@@ -1023,7 +1105,20 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         val prefetchDir = File(getApplication<Application>().cacheDir, "kizuna-pages/$mangaId/$chapterId")
         val parallelism = (state.value.settings.concurrentDownloads * 2).coerceIn(4, 10)
         return try {
-            val local: List<String> = if (manga.source.startsWith("ext:")) {
+            val local: List<String> = if (manga.source.startsWith("novel:")) {
+                val source = NovelSourceRegistry.byId(manga.source) ?: return false
+                val chUrl = chapter.remoteId ?: return false
+                updateDownloadPageProgress(chapterId, 0, 1)
+                val paragraphs = withContext(Dispatchers.IO) { source.fetchChapterText(chUrl) }
+                if (paragraphs.isEmpty()) return false
+                dir.mkdirs()
+                val dest = File(dir, "chapter.txt")
+                withContext(Dispatchers.IO) {
+                    dest.writeText(paragraphs.joinToString("\n\n"), Charsets.UTF_8)
+                }
+                updateDownloadPageProgress(chapterId, 1, 1)
+                listOf(dest.absolutePath)
+            } else if (manga.source.startsWith("ext:")) {
                 val urls = pagesFor(mangaId, chapterId, prefetch = false).getOrElse { throw it }
                 if (urls.isEmpty()) return false
                 updateDownloadPageProgress(chapterId, 0, urls.size)
@@ -1131,6 +1226,52 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             false
         }
     }
+
+    suspend fun novelParagraphsFor(mangaId: String, chapterId: String): Result<List<String>> =
+        withContext(Dispatchers.IO) {
+            val manga = state.value.library.firstOrNull { it.id == mangaId }
+                ?: return@withContext Result.failure(IOException("That light novel is no longer on your shelf."))
+            val chapter = manga.chapters.firstOrNull { it.id == chapterId }
+                ?: return@withContext Result.failure(IOException("That chapter is gone."))
+            val offlinePath = chapter.pages.firstOrNull()
+            if (!offlinePath.isNullOrBlank()) {
+                val file = File(offlinePath)
+                if (file.isFile) {
+                    val list = runCatching {
+                        val raw = file.readText(Charsets.UTF_8).replace("\r\n", "\n")
+                        val byBlank = raw.split(Regex("\\n\\s*\\n")).map { it.trim() }.filter { it.isNotBlank() }
+                        if (byBlank.size <= 1 && raw.contains('\n')) {
+                            raw.split('\n').map { it.trim() }.filter { it.isNotBlank() }
+                        } else byBlank
+                    }.getOrDefault(emptyList())
+                    if (list.isNotEmpty() || manga.source == "studio" || manga.source == "epub") {
+                        return@withContext Result.success(list)
+                    }
+                } else if (manga.source == "studio") {
+                    return@withContext Result.success(emptyList())
+                }
+            } else if (manga.source == "studio") {
+                return@withContext Result.success(emptyList())
+            }
+            val cacheFile = File(getApplication<Application>().cacheDir, "kizuna-novels/$mangaId/$chapterId.txt")
+            if (cacheFile.isFile) {
+                val cached = runCatching {
+                    cacheFile.readText(Charsets.UTF_8).split("\n\n").map { it.trim() }.filter { it.isNotBlank() }
+                }.getOrDefault(emptyList())
+                if (cached.isNotEmpty()) return@withContext Result.success(cached)
+            }
+            val source = NovelSourceRegistry.byId(manga.source)
+                ?: return@withContext Result.failure(IOException("Unsupported novel source."))
+            val chUrl = chapter.remoteId
+                ?: return@withContext Result.failure(IOException("No chapter link available."))
+            runCatching {
+                val paragraphs = source.fetchChapterText(chUrl)
+                if (paragraphs.isEmpty()) throw IOException("Couldn't extract chapter text from ${source.name}.")
+                cacheFile.parentFile?.mkdirs()
+                runCatching { cacheFile.writeText(paragraphs.joinToString("\n\n"), Charsets.UTF_8) }
+                paragraphs
+            }
+        }
 
     suspend fun pagesFor(mangaId: String, chapterId: String, prefetch: Boolean = true): Result<List<String>> =
         withContext(Dispatchers.IO) {
@@ -1434,6 +1575,15 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             sourceId == "local" -> {
                 _selectedExtensionSourceId.value = null
             }
+            sourceId.startsWith("novel:") -> {
+                _selectedExtensionSourceId.value = null
+                extensionBrowseJob?.cancel()
+                extensionBrowseJob = null
+                extensionBrowseSourceId = null
+                extensionPage = 1
+                _extensionBrowse.value = BrowseUiState()
+                browseNovel(sourceId, sort = "popular", query = "", tag = null)
+            }
             sourceId.startsWith("ext:") -> {
                 val id = sourceId.removePrefix("ext:").toLongOrNull()
                 val changed = id != extensionBrowseSourceId
@@ -1496,6 +1646,17 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                             author = remote.author.takeIf { it.isNotBlank() },
                             loading = false
                         )
+                    } else if (sourceId.startsWith("novel:")) {
+                        val source = NovelSourceRegistry.byId(sourceId)
+                            ?: return@withTimeout RemotePreviewInfo(loading = false, error = true)
+                        val detail = source.fetchDetail(remote.id, remote)
+                        RemotePreviewInfo(
+                            chapterCount = detail.chapters.size,
+                            latestChapter = detail.chapters.lastOrNull()?.title,
+                            description = detail.description.takeIf { it.isNotBlank() },
+                            author = detail.author.takeIf { it.isNotBlank() },
+                            loading = false
+                        )
                     } else {
                         val sid = sourceId.removePrefix("ext:").toLongOrNull()
                             ?: return@withTimeout RemotePreviewInfo(loading = false, error = true)
@@ -1536,6 +1697,9 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         val pinned = state.value.settings.pinnedSourceIds
         val allOnline = buildList {
             add(Triple("mangadex", "MangaDex", "en"))
+            NovelSourceRegistry.all.forEach { ns ->
+                add(Triple(ns.id, ns.name, "en"))
+            }
             extensionManager.allSources().forEach { src ->
                 add(Triple("ext:${src.id}", src.name, src.lang.ifBlank { "all" }.lowercase()))
             }
@@ -1549,13 +1713,14 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         _browseTab.value = "sources"
         _activeSourceId.value = null
         _selectedExtensionSourceId.value = null
-        globalSearch(clean, targets, usingPinned = pinnedOnline.isNotEmpty())
+        globalSearch(clean, targets, usingPinned = pinnedOnline.isNotEmpty(), isTagSearch = true)
     }
 
     fun globalSearch(
         rawQuery: String,
         targets: List<Triple<String, String, String>>,
-        usingPinned: Boolean
+        usingPinned: Boolean,
+        isTagSearch: Boolean = false
     ) {
         val query = rawQuery.trim()
         if (query.isBlank()) {
@@ -1591,15 +1756,34 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                                 val result = runCatching {
                                     kotlinx.coroutines.withTimeout(15_000L) {
                                         if (sourceId == "mangadex") {
-                                            api.browse(sort = "popular", query = query, tag = query, offset = 0, includeNsfw = state.value.settings.showNsfw).distinctBy { it.id }
+                                            api.browse(
+                                                sort = "popular",
+                                                query = if (isTagSearch) "" else query,
+                                                tag = if (isTagSearch) query else null,
+                                                offset = 0,
+                                                includeNsfw = state.value.settings.showNsfw
+                                            ).distinctBy { it.id }
+                                        } else if (sourceId.startsWith("novel:")) {
+                                            val ns = NovelSourceRegistry.byId(sourceId)
+                                                ?: return@withTimeout emptyList<RemoteManga>()
+                                            ns.browse(
+                                                sort = "popular",
+                                                query = if (isTagSearch) "" else query,
+                                                tag = if (isTagSearch) query else null,
+                                                page = 1
+                                            ).first.distinctBy { it.id }
                                         } else {
                                             val id = sourceId.removePrefix("ext:").toLongOrNull()
                                                 ?: return@withTimeout emptyList<RemoteManga>()
                                             val source = extensionManager.sourceById(id)
                                                 ?: return@withTimeout emptyList<RemoteManga>()
                                             val baseUrl = (source as? eu.kanade.tachiyomi.source.online.HttpSource)?.baseUrl.orEmpty()
-                                            val (filters, matchedTag) = buildExtensionFilters(source, sort = "popular", tag = query)
-                                            val searchQuery = if (matchedTag) "" else query
+                                            val (filters, matchedTag) = if (isTagSearch) {
+                                                buildExtensionFilters(source, sort = "popular", tag = query)
+                                            } else {
+                                                FilterList() to false
+                                            }
+                                            val searchQuery = if (isTagSearch && matchedTag) "" else query
                                             val page = source.getSearchManga(1, searchQuery, filters)
                                             cacheExtensionManga(source, page.mangas)
                                             page.mangas.map { it.toRemoteManga(baseUrl) }.distinctBy { it.id }
@@ -1751,6 +1935,118 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
 
     fun installedVersion(pkg: String): Long =
         extensionManager.installed.value.firstOrNull { it.packageName == pkg }?.versionCode ?: 0L
+
+    fun browseNovel(sourceId: String, sort: String, query: String, tag: String?) {
+        val source = NovelSourceRegistry.byId(sourceId) ?: return
+        extensionBrowseJob?.cancel()
+        extensionPage = 1
+        extensionBrowseJob = viewModelScope.launch {
+            _extensionBrowse.value = BrowseUiState(
+                loading = true,
+                query = query,
+                sort = sort,
+                tag = tag
+            )
+            runCatching { withContext(Dispatchers.IO) { source.browse(sort, query, tag, 1) } }
+                .onSuccess { (items, hasNext) ->
+                    if (_activeSourceId.value != sourceId) return@onSuccess
+                    extensionPage = 2
+                    _extensionBrowse.value = BrowseUiState(
+                        loading = false,
+                        query = query,
+                        sort = sort,
+                        tag = tag,
+                        items = items,
+                        offset = 2,
+                        endReached = !hasNext
+                    )
+                }
+                .onFailure { e ->
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    if (_activeSourceId.value != sourceId) return@onFailure
+                    _extensionBrowse.value = _extensionBrowse.value.copy(loading = false, error = friendlyError(e))
+                }
+        }
+    }
+
+    fun loadMoreNovel(sourceId: String) {
+        val source = NovelSourceRegistry.byId(sourceId) ?: return
+        val current = _extensionBrowse.value
+        if (current.loading || current.loadingMore || current.endReached) return
+        val page = extensionPage.coerceAtLeast(2)
+        extensionBrowseJob = viewModelScope.launch {
+            _extensionBrowse.value = current.copy(loadingMore = true)
+            runCatching {
+                withContext(Dispatchers.IO) { source.browse(current.sort, current.query, current.tag, page) }
+            }.onSuccess { (items, hasNext) ->
+                if (_activeSourceId.value != sourceId) return@onSuccess
+                extensionPage = page + 1
+                _extensionBrowse.value = _extensionBrowse.value.copy(
+                    loadingMore = false,
+                    items = (_extensionBrowse.value.items + items).distinctBy { it.id },
+                    offset = extensionPage,
+                    endReached = !hasNext
+                )
+            }.onFailure { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (_activeSourceId.value != sourceId) return@onFailure
+                _extensionBrowse.value = _extensionBrowse.value.copy(loadingMore = false, error = friendlyError(e))
+            }
+        }
+    }
+
+    fun addNovelManga(sourceId: String, remote: RemoteManga, onAdded: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            _busy.value = "wiring up “${remote.title}”..."
+            try {
+                val source = NovelSourceRegistry.byId(sourceId)
+                    ?: throw IllegalStateException("Novel source unavailable.")
+                val detail = withContext(Dispatchers.IO) { source.fetchDetail(remote.id, remote) }
+                if (detail.chapters.isEmpty()) {
+                    _message.emit("No readable chapters found for that novel.")
+                    return@launch
+                }
+                val now = System.currentTimeMillis()
+                val chapters = detail.chapters.mapIndexed { idx, ch ->
+                    Chapter(
+                        id = "nov-${source.id}-${ch.url.hashCode().toUInt()}",
+                        title = ch.title,
+                        number = ch.number,
+                        pages = emptyList(),
+                        pageCountHint = 0,
+                        remoteId = ch.url,
+                        addedAt = now + idx
+                    )
+                }.distinctBy { it.id }
+                val novel = Manga(
+                    id = java.util.UUID.randomUUID().toString(),
+                    title = detail.title,
+                    author = detail.author,
+                    description = detail.description,
+                    cover = detail.coverUrl,
+                    source = source.id,
+                    remoteId = remote.id,
+                    status = detail.status.ifBlank { "ongoing" },
+                    tags = detail.tags,
+                    chapters = chapters,
+                    addedAt = now,
+                    latestAt = now
+                )
+                val added = repo.addManga(novel)
+                if (added) {
+                    _message.emit("Added “${novel.title}” · ${chapters.size} chapters")
+                    refreshStorage()
+                    onAdded(novel.id)
+                } else {
+                    _message.emit("That light novel is already on your shelf.")
+                }
+            } catch (t: Throwable) {
+                _message.emit(friendlyError(t))
+            } finally {
+                _busy.value = null
+            }
+        }
+    }
 
     fun loadExtensionPopular(force: Boolean = false) {
         val sourceId = _selectedExtensionSourceId.value ?: return
@@ -2074,6 +2370,602 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         publicationStatus = statusString(status),
         year = ""
     )
+
+    // ------------------------------------------------------------- novel writer
+
+    fun createStudioNovel(
+        title: String,
+        author: String = "",
+        description: String = "",
+        tags: List<String> = emptyList(),
+        coverUri: Uri? = null,
+        onCreated: (mangaId: String, chapterId: String) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val cleanTitle = title.trim().ifBlank { "Untitled Novel" }
+            val mangaId = java.util.UUID.randomUUID().toString()
+            val chapterId = "stu-${java.util.UUID.randomUUID().toString().take(12)}"
+            val now = System.currentTimeMillis()
+            val coverPath = withContext(Dispatchers.IO) {
+                if (coverUri != null) copyStudioCover(mangaId, coverUri) else ""
+            }
+            val chapterFile = withContext(Dispatchers.IO) {
+                val dir = File(getApplication<Application>().filesDir, "library/$mangaId/studio")
+                dir.mkdirs()
+                File(dir, "$chapterId.txt").apply { writeText("", Charsets.UTF_8) }
+            }
+            val firstChapter = Chapter(
+                id = chapterId,
+                title = "Chapter 1",
+                number = "1",
+                pages = listOf(chapterFile.absolutePath),
+                pageCountHint = 0,
+                addedAt = now
+            )
+            val cleanTags = (listOf("Light Novel", "Original") + tags.map { it.trim() }.filter { it.isNotBlank() })
+                .distinctBy { it.lowercase() }
+                .take(10)
+            val novel = Manga(
+                id = mangaId,
+                title = cleanTitle,
+                author = author.trim().ifBlank { "You" },
+                description = description.trim(),
+                cover = coverPath,
+                source = "studio",
+                status = "ongoing",
+                tags = cleanTags,
+                chapters = listOf(firstChapter),
+                addedAt = now,
+                latestAt = now
+            )
+            repo.addManga(novel)
+            refreshStorage()
+            _message.emit("Created “$cleanTitle” ♡")
+            onCreated(mangaId, chapterId)
+        }
+    }
+
+    fun updateStudioNovelMeta(
+        mangaId: String,
+        title: String,
+        author: String,
+        description: String,
+        tags: List<String>,
+        status: String,
+        coverUri: Uri? = null
+    ) {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            val coverPath = if (coverUri != null) {
+                withContext(Dispatchers.IO) { copyStudioCover(mangaId, coverUri) }.ifBlank { manga.cover }
+            } else {
+                manga.cover
+            }
+            val cleanTags = tags.map { it.trim() }.filter { it.isNotBlank() }.distinctBy { it.lowercase() }.take(10)
+            repo.replaceManga(
+                manga.copy(
+                    title = title.trim().ifBlank { manga.title },
+                    author = author.trim(),
+                    description = description.trim(),
+                    tags = cleanTags,
+                    status = status.ifBlank { manga.status },
+                    cover = coverPath
+                )
+            )
+            refreshStorage()
+            _message.emit("Novel details saved ♡")
+        }
+    }
+
+    fun createStudioChapter(
+        mangaId: String,
+        title: String = "",
+        onCreated: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            val nextNum = (manga.chapters.mapNotNull { it.number.toIntOrNull() }.maxOrNull() ?: manga.chapters.size) + 1
+            val chapterId = "stu-${java.util.UUID.randomUUID().toString().take(12)}"
+            val cleanTitle = title.trim().ifBlank { "Chapter $nextNum" }
+            val now = System.currentTimeMillis()
+            val chapterFile = withContext(Dispatchers.IO) {
+                val dir = File(getApplication<Application>().filesDir, "library/$mangaId/studio")
+                dir.mkdirs()
+                File(dir, "$chapterId.txt").apply { writeText("", Charsets.UTF_8) }
+            }
+            val newChapter = Chapter(
+                id = chapterId,
+                title = cleanTitle,
+                number = nextNum.toString(),
+                pages = listOf(chapterFile.absolutePath),
+                pageCountHint = 0,
+                addedAt = now
+            )
+            repo.replaceManga(
+                manga.copy(
+                    chapters = manga.chapters + newChapter,
+                    latestAt = now
+                )
+            )
+            onCreated(chapterId)
+        }
+    }
+
+    fun saveStudioChapter(
+        mangaId: String,
+        chapterId: String,
+        title: String,
+        bodyText: String,
+        silent: Boolean = false
+    ) {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            val chapter = manga.chapters.firstOrNull { it.id == chapterId } ?: return@launch
+            val normalized = bodyText.replace("\r\n", "\n")
+            val paragraphCount = normalized.split(Regex("\\n\\s*\\n|\\n")).count { it.isNotBlank() }
+            val filePath = withContext(Dispatchers.IO) {
+                val existing = chapter.pages.firstOrNull()?.takeIf { it.isNotBlank() }?.let { File(it) }
+                val dest = existing ?: File(
+                    File(getApplication<Application>().filesDir, "library/$mangaId/studio").apply { mkdirs() },
+                    "$chapterId.txt"
+                )
+                dest.parentFile?.mkdirs()
+                dest.writeText(normalized, Charsets.UTF_8)
+                dest.absolutePath
+            }
+            val now = System.currentTimeMillis()
+            val updatedChapter = chapter.copy(
+                title = title.trim().ifBlank { chapter.title },
+                pages = listOf(filePath),
+                pageCountHint = paragraphCount
+            )
+            val fresh = state.value.library.firstOrNull { it.id == mangaId } ?: manga
+            repo.replaceManga(
+                fresh.copy(
+                    chapters = fresh.chapters.map { if (it.id == chapterId) updatedChapter else it },
+                    latestAt = now
+                )
+            )
+            if (!silent) {
+                _message.emit("Saved “${updatedChapter.title}” ♡")
+            }
+        }
+    }
+
+    suspend fun readStudioChapterText(mangaId: String, chapterId: String): String = withContext(Dispatchers.IO) {
+        val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@withContext ""
+        val chapter = manga.chapters.firstOrNull { it.id == chapterId } ?: return@withContext ""
+        val path = chapter.pages.firstOrNull() ?: return@withContext ""
+        val file = File(path)
+        if (file.isFile) runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("") else ""
+    }
+
+    fun deleteStudioChapter(mangaId: String, chapterId: String) {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            val chapter = manga.chapters.firstOrNull { it.id == chapterId } ?: return@launch
+            withContext(Dispatchers.IO) {
+                chapter.pages.firstOrNull()?.let { runCatching { File(it).delete() } }
+            }
+            repo.replaceManga(
+                manga.copy(chapters = manga.chapters.filterNot { it.id == chapterId })
+            )
+            refreshStorage()
+            _message.emit("Deleted “${chapter.title}”.")
+        }
+    }
+
+    fun exportStudioNovelTxt(mangaId: String, uri: Uri) {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            _busy.value = "exporting manuscript..."
+            try {
+                withContext(Dispatchers.IO) {
+                    val out = buildString {
+                        appendLine(manga.title)
+                        if (manga.author.isNotBlank()) appendLine("By ${manga.author}")
+                        if (manga.description.isNotBlank()) {
+                            appendLine()
+                            appendLine(manga.description)
+                        }
+                        appendLine()
+                        appendLine("=".repeat(40))
+                        manga.readingOrderChapters.forEach { ch ->
+                            appendLine()
+                            appendLine(ch.title)
+                            appendLine("-".repeat(ch.title.length.coerceAtMost(40)))
+                            appendLine()
+                            val text = ch.pages.firstOrNull()?.let { File(it) }
+                                ?.takeIf { it.isFile }
+                                ?.readText(Charsets.UTF_8)
+                                .orEmpty()
+                            appendLine(text.trim())
+                            appendLine()
+                        }
+                    }
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(out.toByteArray(Charsets.UTF_8))
+                    } ?: throw IOException("Could not open export destination.")
+                }
+                _message.emit("Exported “${manga.title}.txt” ♡")
+            } catch (t: Throwable) {
+                _message.emit(friendlyError(t))
+            } finally {
+                _busy.value = null
+            }
+        }
+    }
+
+    private fun copyStudioCover(mangaId: String, uri: Uri): String {
+        return runCatching {
+            val resolver = getApplication<Application>().contentResolver
+            val mime = resolver.getType(uri).orEmpty()
+            val ext = when {
+                mime.contains("png") -> "png"
+                mime.contains("webp") -> "webp"
+                else -> "jpg"
+            }
+            val dir = File(getApplication<Application>().filesDir, "library/$mangaId").apply { mkdirs() }
+            val dest = File(dir, "cover_${System.currentTimeMillis()}.$ext")
+            resolver.openInputStream(uri)?.use { input ->
+                dest.outputStream().use { input.copyTo(it) }
+            } ?: return ""
+            dest.absolutePath
+        }.getOrDefault("")
+    }
+
+    fun exportStudioNovelEpub(mangaId: String, uri: Uri) {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            _busy.value = "building epub..."
+            try {
+                withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { stream ->
+                        com.kurizu.kizuna.data.EpubExporter.export(manga, stream)
+                    } ?: throw IOException("Could not open export destination.")
+                }
+                _message.emit("Exported “${manga.title}.epub” ♡")
+            } catch (t: Throwable) {
+                _message.emit(friendlyError(t))
+            } finally {
+                _busy.value = null
+            }
+        }
+    }
+
+    fun saveStoryNote(
+        mangaId: String,
+        noteId: String? = null,
+        title: String,
+        category: String,
+        body: String
+    ) {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            val now = System.currentTimeMillis()
+            val cleanTitle = title.trim().ifBlank { "Untitled Note" }
+            val cleanCategory = category.trim().ifBlank { "Note" }
+            val cleanBody = body.trim()
+            val updatedNotes = if (noteId != null && manga.notes.any { it.id == noteId }) {
+                manga.notes.map { n ->
+                    if (n.id == noteId) n.copy(title = cleanTitle, category = cleanCategory, body = cleanBody, updatedAt = now)
+                    else n
+                }
+            } else {
+                listOf(
+                    com.kurizu.kizuna.data.StoryNote(
+                        title = cleanTitle,
+                        category = cleanCategory,
+                        body = cleanBody,
+                        updatedAt = now
+                    )
+                ) + manga.notes
+            }
+            repo.replaceManga(manga.copy(notes = updatedNotes))
+            _message.emit("Saved note “$cleanTitle” ♡")
+        }
+    }
+
+    fun deleteStoryNote(mangaId: String, noteId: String) {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            repo.replaceManga(manga.copy(notes = manga.notes.filterNot { it.id == noteId }))
+            _message.emit("Note deleted.")
+        }
+    }
+
+    // --------------------------------------------------------------- bookmarks
+
+    fun toggleBookmark(mangaId: String, chapterId: String, page: Int, snippet: String = "") {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            val chapter = manga.chapters.firstOrNull { it.id == chapterId } ?: return@launch
+            val bm = com.kurizu.kizuna.data.Bookmark(
+                mangaId = manga.id,
+                chapterId = chapter.id,
+                mangaTitle = manga.title,
+                chapterTitle = chapter.title,
+                page = page.coerceAtLeast(0),
+                snippet = snippet.trim().take(160),
+                isNovel = manga.isNovel
+            )
+            val added = repo.toggleBookmark(bm)
+            _message.emit(if (added) "Bookmarked ♡" else "Bookmark removed.")
+        }
+    }
+
+    fun removeBookmark(id: String) {
+        viewModelScope.launch { repo.removeBookmark(id) }
+    }
+
+    fun clearBookmarks() {
+        viewModelScope.launch {
+            repo.clearBookmarks()
+            _message.emit("Bookmarks cleared.")
+        }
+    }
+
+    // -------------------------------------------------------- source migration
+
+    suspend fun searchMigrationSources(
+        manga: Manga,
+        query: String
+    ): List<SourceSearchResult> = withContext(Dispatchers.IO) {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isBlank()) return@withContext emptyList()
+        val targets: List<Triple<String, String, String>> = if (manga.isNovel) {
+            NovelSourceRegistry.all
+                .filter { it.id != manga.source }
+                .map { Triple(it.id, it.name, "en") }
+        } else {
+            buildList {
+                if (manga.source != "mangadex") add(Triple("mangadex", "MangaDex", "en"))
+                extensionManager.installed.value
+                    .flatMap { it.sources }
+                    .filter { "ext:${it.id}" != manga.source && (it.lang.equals("en", true) || it.lang.equals("all", true)) }
+                    .distinctBy { it.id }
+                    .take(16)
+                    .forEach { src -> add(Triple("ext:${src.id}", src.name, src.lang)) }
+            }
+        }
+        val sem = Semaphore(4)
+        kotlinx.coroutines.coroutineScope {
+            targets.map { (srcId, srcName, lang) ->
+                async {
+                    sem.acquire()
+                    try {
+                        val items = runCatching {
+                            kotlinx.coroutines.withTimeout(12_000L) {
+                                when {
+                                    srcId == "mangadex" ->
+                                        api.browse(sort = "popular", query = cleanQuery, tag = null, offset = 0, includeNsfw = state.value.settings.showNsfw)
+                                    srcId.startsWith("novel:") ->
+                                        NovelSourceRegistry.byId(srcId)?.browse("popular", cleanQuery, null, 1)?.first.orEmpty()
+                                    srcId.startsWith("ext:") -> {
+                                        val sid = srcId.removePrefix("ext:").toLongOrNull() ?: return@withTimeout emptyList()
+                                        val src = extensionManager.sourceById(sid) ?: return@withTimeout emptyList()
+                                        val base = (src as? eu.kanade.tachiyomi.source.online.HttpSource)?.baseUrl.orEmpty()
+                                        val page = src.getSearchManga(1, cleanQuery, FilterList())
+                                        cacheExtensionManga(src, page.mangas)
+                                        page.mangas.map { it.toRemoteManga(base) }
+                                    }
+                                    else -> emptyList()
+                                }
+                            }
+                        }.getOrDefault(emptyList()).distinctBy { it.id }.take(8)
+                        SourceSearchResult(srcId, srcName, lang, items = items, loading = false)
+                    } finally {
+                        sem.release()
+                    }
+                }
+            }.awaitAll().filter { it.items.isNotEmpty() }
+        }
+    }
+
+    fun migrateManga(
+        mangaId: String,
+        targetSourceId: String,
+        targetRemote: RemoteManga,
+        onDone: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val old = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            _busy.value = "migrating “${old.title}”..."
+            try {
+                val now = System.currentTimeMillis()
+                val fetched: Manga = withContext(Dispatchers.IO) {
+                    when {
+                        targetSourceId == "mangadex" -> {
+                            val chapters = api.chapters(targetRemote.id)
+                            targetRemote.toManga(chapters)
+                        }
+                        targetSourceId.startsWith("novel:") -> {
+                            val src = NovelSourceRegistry.byId(targetSourceId)
+                                ?: throw IOException("Target novel source unavailable.")
+                            val detail = src.fetchDetail(targetRemote.id, targetRemote)
+                            val chs = detail.chapters.mapIndexed { idx, ch ->
+                                Chapter(
+                                    id = "nov-${src.id}-${ch.url.hashCode().toUInt()}",
+                                    title = ch.title,
+                                    number = ch.number,
+                                    remoteId = ch.url,
+                                    addedAt = now + idx
+                                )
+                            }.distinctBy { it.id }
+                            Manga(
+                                id = old.id,
+                                title = detail.title,
+                                author = detail.author,
+                                description = detail.description,
+                                cover = detail.coverUrl,
+                                source = src.id,
+                                remoteId = targetRemote.id,
+                                status = detail.status.ifBlank { old.status },
+                                tags = detail.tags,
+                                chapters = chs,
+                                addedAt = old.addedAt,
+                                latestAt = now
+                            )
+                        }
+                        targetSourceId.startsWith("ext:") -> {
+                            val sid = targetSourceId.removePrefix("ext:").toLongOrNull()
+                                ?: throw IOException("Target source unavailable.")
+                            val src = extensionManager.sourceById(sid)
+                                ?: throw IOException("Target extension is not installed.")
+                            val smanga = eu.kanade.tachiyomi.source.model.SManga.create().apply {
+                                url = targetRemote.id
+                                title = targetRemote.title
+                                thumbnail_url = targetRemote.coverUrl
+                                author = targetRemote.author
+                                description = targetRemote.description
+                            }
+                            val update = src.getMangaUpdate(smanga, emptyList(), true, true)
+                            extensionUpdateToManga(src, update.manga, update.chapters)
+                        }
+                        else -> throw IOException("Unsupported migration target.")
+                    }
+                }
+                if (fetched.chapters.isEmpty()) {
+                    _message.emit("Target source has no readable chapters.")
+                    return@launch
+                }
+                // Transfer read progress by canonical chapter key AND up to highest read chapter number
+                val readKeys = old.chapters.filter { it.read }
+                    .map { com.kurizu.kizuna.data.canonicalChapterKey(it) }
+                    .toSet()
+                val maxReadNum = old.chapters.filter { it.read }
+                    .mapNotNull { it.number.toDoubleOrNull() ?: com.kurizu.kizuna.data.extractChapterNumber(it.title)?.toDoubleOrNull() }
+                    .maxOrNull()
+
+                val transferredChapters = com.kurizu.kizuna.data.deduplicateChapters(fetched.chapters).map { ch ->
+                    val key = com.kurizu.kizuna.data.canonicalChapterKey(ch)
+                    val chNum = ch.number.toDoubleOrNull() ?: com.kurizu.kizuna.data.extractChapterNumber(ch.title)?.toDoubleOrNull()
+                    val wasRead = key in readKeys || (maxReadNum != null && chNum != null && chNum <= maxReadNum)
+                    if (wasRead) ch.copy(read = true) else ch
+                }
+
+                // Clean old offline downloads since chapters now belong to the new source
+                withContext(Dispatchers.IO) {
+                    File(getApplication<Application>().filesDir, "library/${old.id}/offline").deleteRecursively()
+                }
+
+                val migrated = old.copy(
+                    title = fetched.title.ifBlank { old.title },
+                    author = fetched.author.ifBlank { old.author },
+                    description = fetched.description.ifBlank { old.description },
+                    cover = fetched.cover.ifBlank { old.cover },
+                    source = fetched.source,
+                    remoteId = fetched.remoteId,
+                    tags = fetched.tags.ifEmpty { old.tags },
+                    chapters = transferredChapters,
+                    latestAt = now
+                )
+                repo.replaceManga(migrated)
+                refreshStorage()
+                val transferredCount = transferredChapters.count { it.read }
+                _message.emit("Migrated to ${fetched.title} · $transferredCount read chapters kept ♡")
+                onDone()
+            } catch (t: Throwable) {
+                _message.emit(friendlyError(t))
+            } finally {
+                _busy.value = null
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- app updates
+
+    fun checkForAppUpdate(silent: Boolean = false) {
+        if (_checkingAppUpdate.value) return
+        val app = getApplication<Application>()
+        val sp = app.getSharedPreferences("kizuna_updater", android.content.Context.MODE_PRIVATE)
+        if (silent) {
+            val lastCheck = sp.getLong("last_check_at", 0L)
+            if (System.currentTimeMillis() - lastCheck < 6L * 60 * 60 * 1000) return
+        }
+        viewModelScope.launch {
+            _checkingAppUpdate.value = true
+            try {
+                val info = withContext(Dispatchers.IO) {
+                    com.kurizu.kizuna.data.AppUpdater.checkLatestRelease(BuildConfig.VERSION_NAME)
+                }
+                sp.edit().putLong("last_check_at", System.currentTimeMillis()).apply()
+                if (info != null) {
+                    val skipped = sp.getString("skipped_version", null)
+                    if (!silent || skipped != info.version) {
+                        _appUpdate.value = info
+                        com.kurizu.kizuna.data.AppUpdater.postMascotUpdateNotification(app, info)
+                    }
+                } else if (!silent) {
+                    val clean = com.kurizu.kizuna.data.AppUpdater.normalizeVersion(BuildConfig.VERSION_NAME)
+                    _message.emit("You're on the latest kizuna (v$clean) ♡")
+                }
+            } catch (t: Throwable) {
+                if (!silent) _message.emit(friendlyError(t))
+            } finally {
+                _checkingAppUpdate.value = false
+            }
+        }
+    }
+
+    fun dismissAppUpdate(skipVersion: Boolean = false) {
+        val current = _appUpdate.value
+        if (skipVersion && current != null) {
+            getApplication<Application>()
+                .getSharedPreferences("kizuna_updater", android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putString("skipped_version", current.version)
+                .apply()
+        }
+        _appUpdate.value = null
+    }
+
+    fun downloadAndInstallAppUpdate() {
+        val info = _appUpdate.value ?: return
+        if (_appUpdateProgress.value != null) return
+        val app = getApplication<Application>()
+        if (info.apkUrl.isBlank()) {
+            runCatching {
+                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(info.htmlUrl)).apply {
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                app.startActivity(intent)
+            }
+            _appUpdate.value = null
+            return
+        }
+        viewModelScope.launch {
+            _appUpdateProgress.value = 0f
+            try {
+                val apkFile = withContext(Dispatchers.IO) {
+                    com.kurizu.kizuna.data.AppUpdater.downloadApk(app, info.apkUrl) { pct ->
+                        _appUpdateProgress.value = pct
+                    }
+                }
+                _appUpdateProgress.value = null
+                _appUpdate.value = null
+                com.kurizu.kizuna.data.AppUpdater.launchInstaller(app, apkFile)
+            } catch (t: Throwable) {
+                _appUpdateProgress.value = null
+                _message.emit(friendlyError(t))
+            }
+        }
+    }
+
+    fun previewMascotUpdateNotification() {
+        val app = getApplication<Application>()
+        val clean = com.kurizu.kizuna.data.AppUpdater.normalizeVersion(BuildConfig.VERSION_NAME)
+        val sample = com.kurizu.kizuna.data.AppUpdateInfo(
+            version = clean,
+            tag = "v$clean",
+            releaseNotes = "• Novel Writer Pro with .epub export & Story Notes\n• Mihon-style Source Migration\n• Bookmarks, Reading Stats & 9 Light Novel sources",
+            apkUrl = "",
+            htmlUrl = "https://github.com/${com.kurizu.kizuna.data.AppUpdater.GITHUB_OWNER}/${com.kurizu.kizuna.data.AppUpdater.GITHUB_REPO}/releases"
+        )
+        com.kurizu.kizuna.data.AppUpdater.postMascotUpdateNotification(app, sample)
+        _appUpdate.value = sample
+        _message.tryEmit("Sent Kizuna update alert ♡")
+    }
 
     fun friendlyError(t: Throwable): String {
         val msg = t.message.orEmpty()

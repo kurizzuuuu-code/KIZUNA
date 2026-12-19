@@ -39,6 +39,8 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.FormatListBulleted
@@ -95,6 +97,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.kurizu.kizuna.KizunaViewModel
+import com.kurizu.kizuna.data.Bookmark
 import com.kurizu.kizuna.data.Chapter
 import com.kurizu.kizuna.data.Manga
 import com.kurizu.kizuna.data.PersistedState
@@ -127,7 +130,8 @@ fun ReaderScreen(
     state: PersistedState,
     vm: KizunaViewModel,
     onBack: () -> Unit,
-    onOpenReader: (String, String) -> Unit = { _, _ -> }
+    onOpenReader: (String, String) -> Unit = { _, _ -> },
+    onOpenWriter: (String, String) -> Unit = { _, _ -> }
 ) {
     val manga = state.library.firstOrNull { it.id == mangaId }
     val chapter = manga?.chapters?.firstOrNull { it.id == chapterId }
@@ -176,6 +180,22 @@ fun ReaderScreen(
                 PixelButton("go back", onClick = onBack)
             }
         }
+        return
+    }
+
+    if (manga.source == "epub" || manga.source == "studio" || manga.source.startsWith("novel:")) {
+        NovelReaderScreen(
+            manga = manga,
+            chapter = chapter,
+            settings = state.settings,
+            bookmarks = state.bookmarks,
+            vm = vm,
+            onBack = onBack,
+            onOpenReader = onOpenReader,
+            onEditChapter = if (manga.source == "studio") {
+                { onOpenWriter(manga.id, chapter.id) }
+            } else null
+        )
         return
     }
 
@@ -250,8 +270,12 @@ fun ReaderScreen(
                     pages = pages,
                     prefetched = prefetched,
                     settings = state.settings,
+                    bookmarks = state.bookmarks,
                     onBack = onBack,
                     onOpenReader = onOpenReader,
+                    onToggleBookmark = { cId, page ->
+                        vm.toggleBookmark(mangaId, cId, page, "Page ${page + 1}")
+                    },
                     onLoadChapterPages = { targetChapterId -> vm.pagesFor(mangaId, targetChapterId) },
                     onProgress = { cId, page, totalPages, markRead ->
                         vm.saveProgress(mangaId, cId, page, totalPages, markRead)
@@ -295,8 +319,10 @@ private fun ReaderBody(
     pages: List<String>,
     prefetched: Map<String, List<String?>>,
     settings: Settings,
+    bookmarks: List<Bookmark> = emptyList(),
     onBack: () -> Unit,
     onOpenReader: (String, String) -> Unit,
+    onToggleBookmark: (String, Int) -> Unit = { _, _ -> },
     onLoadChapterPages: suspend (String) -> Result<List<String>>,
     onProgress: (String, Int, Int, Boolean) -> Unit,
     onToggleMode: () -> Unit,
@@ -780,6 +806,16 @@ private fun ReaderBody(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                val isBookmarked = bookmarks.any {
+                    it.mangaId == manga.id && it.chapterId == activeChapter.id && it.page == currentPage
+                }
+                IconButtonPixel(
+                    icon = if (isBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                    contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark page",
+                    accent = if (isBookmarked) PinkHot else Mist,
+                    onClick = { onToggleBookmark(activeChapter.id, currentPage) }
+                )
+                Spacer(Modifier.width(6.dp))
                 IconButtonPixel(
                     icon = Icons.Default.FormatListBulleted,
                     contentDescription = "Chapters",

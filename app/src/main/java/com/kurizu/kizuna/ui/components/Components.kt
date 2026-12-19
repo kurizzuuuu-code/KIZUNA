@@ -38,10 +38,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.History
@@ -55,7 +58,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -565,21 +571,70 @@ fun CoverArt(
     contentScale: ContentScale = ContentScale.Crop
 ) {
     val context = LocalContext.current
-    if (src.isBlank()) {
+    var attempt by remember(src) { mutableIntStateOf(0) }
+    var failed by remember(src) { mutableStateOf(false) }
+
+    if (src.isBlank() || failed) {
         Box(
             modifier.background(Brush.linearGradient(listOf(Violet, Ink))),
             contentAlignment = Alignment.Center
         ) {
-            Icon(Icons.Default.MenuBook, null, tint = Lilac.copy(alpha = 0.7f), modifier = Modifier.size(34.dp))
+            Icon(
+                Icons.AutoMirrored.Filled.MenuBook,
+                null,
+                tint = Lilac.copy(alpha = 0.7f),
+                modifier = Modifier.size(34.dp)
+            )
         }
     } else {
         AsyncImage(
-            model = imageModel(context, src),
+            model = imageModel(context, src, attempt),
             contentDescription = contentDescription,
             contentScale = contentScale,
             placeholder = ColorPainter(InkSoft),
             error = ColorPainter(InkSoft),
+            onError = {
+                if (attempt < 1 && src.startsWith("http")) {
+                    attempt++
+                } else {
+                    failed = true
+                }
+            },
             modifier = modifier
+        )
+    }
+}
+
+@Composable
+fun MediaTypeBadge(
+    isNovel: Boolean,
+    isStudio: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val bg = when {
+        isStudio -> PinkHot
+        isNovel -> Color(0xFF7B5CFF)
+        else -> Mist
+    }
+    val fg = if (isNovel || isStudio) Paper else Ink
+    val icon = when {
+        isStudio -> Icons.Default.Edit
+        isNovel -> Icons.AutoMirrored.Filled.MenuBook
+        else -> Icons.Default.Dashboard
+    }
+    Box(
+        modifier
+            .size(23.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .border(1.8.dp, Ink, RoundedCornerShape(6.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = if (isNovel) "Light Novel" else "Manga",
+            tint = fg,
+            modifier = Modifier.size(13.dp)
         )
     }
 }
@@ -660,6 +715,14 @@ fun MangaCard(
                             Icon(Icons.Default.Check, "Selected", tint = Paper, modifier = Modifier.size(16.dp))
                         }
                     }
+                } else {
+                    MediaTypeBadge(
+                        isNovel = manga.isNovel,
+                        isStudio = manga.source == "studio",
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(7.dp)
+                    )
                 }
                 if (showBadge && manga.unreadCount > 0) {
                     Text(
@@ -891,10 +954,13 @@ fun KizunaTaskbar(
 
 // ------------------------------------------------------------------- helpers
 
-fun sourceLabel(source: String): String = when (source) {
-    "demo" -> "kizuna originals"
-    "local" -> "local file"
-    "mangadex" -> "mangadex"
+fun sourceLabel(source: String): String = when {
+    source == "studio" -> "my novel"
+    source == "epub" -> "light novel"
+    source.startsWith("novel:") -> "${source.removePrefix("novel:")} · novel"
+    source == "local" -> "local file"
+    source == "mangadex" -> "mangadex"
+    source.startsWith("ext:") -> "extension"
     else -> source
 }
 

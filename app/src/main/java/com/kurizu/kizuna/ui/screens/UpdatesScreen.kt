@@ -80,7 +80,7 @@ fun UpdatesScreen(
         }.sortedByDescending { it.second.addedAt }
     }
     val onlineCount = remember(state.library) {
-        state.library.count { it.source == "mangadex" || it.source.startsWith("ext:") }
+        state.library.count { it.source == "mangadex" || it.source.startsWith("ext:") || it.source.startsWith("novel:") }
     }
 
     Column(

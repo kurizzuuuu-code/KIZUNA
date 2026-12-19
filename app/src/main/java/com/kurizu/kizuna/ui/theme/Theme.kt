@@ -66,6 +66,24 @@ val DarkKizunaPalette = KizunaPalette(
     taskbarStops = listOf(Color(0xFF241039), Color(0xFF130720))
 )
 
+val PinkKizunaPalette = KizunaPalette(
+    isDark = false,
+    cardBg = Color(0xFFFFF2F8),
+    cardBgDim = Color(0xFFFFDFEE),
+    titleBarStart = Color(0xFFFFD1E8),
+    titleBarEnd = Color(0xFFFF9ECF),
+    cardText = Color(0xFF4A0D32),
+    cardTextSoft = Color(0xFF7D2E5C),
+    border = Color(0xFF4A0D32),
+    shadow = Color(0xFF4A0D32).copy(alpha = 0.88f),
+    chipBg = Color(0xFFFFF2F8),
+    chipText = Color(0xFF4A0D32),
+    inputBg = Color(0xFFFFF6FA),
+    inputText = Color(0xFF4A0D32),
+    bgStops = listOf(Color(0xFFFF7EB6), Color(0xFFD94B94), Color(0xFF8E2464), Color(0xFF4A0D32)),
+    taskbarStops = listOf(Color(0xFFD94B94), Color(0xFF8E2464))
+)
+
 val LocalAccent = staticCompositionLocalOf { Pink }
 val LocalKizunaPalette = staticCompositionLocalOf { LightKizunaPalette }
 
@@ -105,10 +123,14 @@ private val KizunaShapes = Shapes(
 @Composable
 fun KizunaTheme(
     accentName: String = "pink",
-    darkMode: Boolean = false,
+    themeMode: String = "light",
     content: @Composable () -> Unit
 ) {
-    val palette = if (darkMode) DarkKizunaPalette else LightKizunaPalette
+    val palette = when (themeMode) {
+        "dark" -> DarkKizunaPalette
+        "pink" -> PinkKizunaPalette
+        else -> LightKizunaPalette
+    }
     CompositionLocalProvider(
         LocalAccent provides accentColor(accentName),
         LocalKizunaPalette provides palette
