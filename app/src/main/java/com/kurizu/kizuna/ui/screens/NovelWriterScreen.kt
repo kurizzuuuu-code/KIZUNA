@@ -154,6 +154,23 @@ fun NovelWriterScreen(
     ) { uri ->
         uri?.let { vm.exportStudioNovelEpub(manga.id, it) }
     }
+    val inlineImagePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            vm.addStudioChapterImage(manga.id, uri) { savedPath ->
+                val text = bodyField.text
+                val sel = bodyField.selection
+                val start = sel.min.coerceIn(0, text.length)
+                val end = sel.max.coerceIn(0, text.length)
+                val snippet = "\n\n[[IMG:$savedPath]]\n\n"
+                val updated = text.substring(0, start) + snippet + text.substring(end)
+                val newCursor = (start + snippet.length).coerceIn(0, updated.length)
+                bodyField = TextFieldValue(updated, selection = TextRange(newCursor))
+                dirty = true
+            }
+        }
+    }
 
     // Load chapter content from disk when active chapter changes
     LaunchedEffect(activeChapter?.id) {
@@ -526,6 +543,22 @@ fun NovelWriterScreen(
                     QuickInsertChip("—", canvas) { insertAtCursor("—") }
                     QuickInsertChip("“”", canvas) { insertAtCursor("“”", cursorOffsetFromEnd = 1) }
                     QuickInsertChip("***", canvas) { insertAtCursor("\n\n***\n\n") }
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(canvas.bg)
+                            .border(1.dp, canvas.divider, RoundedCornerShape(10.dp))
+                            .clickable { inlineImagePicker.launch("image/*") },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Image,
+                            contentDescription = "Insert illustration",
+                            tint = canvas.text,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
                     Spacer(Modifier.width(4.dp))
                     Box(
                         Modifier

@@ -141,6 +141,11 @@ data class Settings(
     val readerAutoNextChapter: Boolean = true,
     val novelFontSize: Int = 18,
     val novelFontFamily: String = "serif",
+    val novelLineHeight: Float = 1.65f,
+    val novelMarginHorizontal: Int = 22,
+    val novelParagraphSpacing: Int = 16,
+    val novelTextAlign: String = "left",
+    val novelShowMiniBar: Boolean = true,
 
     // -------------------------------------------------------------- downloads
     val downloadOnlyOnWifi: Boolean = false,

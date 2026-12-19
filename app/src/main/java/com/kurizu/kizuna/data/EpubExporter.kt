@@ -76,6 +76,14 @@ p {
   max-width: 100%;
   max-height: 95vh;
 }
+.illus {
+  text-align: center;
+  margin: 1.2em 0;
+}
+.illus img {
+  max-width: 100%;
+  height: auto;
+}
 """
             )
 
@@ -103,7 +111,10 @@ p {
                 )
             }
 
-            // 5. Chapters XHTML
+            // 5. Chapters XHTML + embedded inline illustrations
+            val embeddedImages = LinkedHashMap<String, Triple<String, String, String>>() // absPath -> (id, href, mime)
+            var illCounter = 0
+
             val chapterFiles = chapters.mapIndexed { idx, ch ->
                 val filename = "ch_%04d.xhtml".format(Locale.US, idx + 1)
                 val rawText = ch.pages.firstOrNull()?.let { File(it) }
@@ -123,8 +134,34 @@ p {
                     "<p></p>"
                 } else {
                     paragraphs.joinToString("\n") { p ->
-                        val escaped = esc(p).replace("\n", "<br/>")
-                        "  <p>$escaped</p>"
+                        if (p.startsWith("[[IMG:") && p.endsWith("]]")) {
+                            val imgPath = p.removePrefix("[[IMG:").removeSuffix("]]").trim()
+                            val imgFile = File(imgPath)
+                            if (imgFile.isFile && imgFile.length() > 0L) {
+                                val meta = embeddedImages.getOrPut(imgPath) {
+                                    illCounter++
+                                    val ext = imgFile.extension.lowercase(Locale.US)
+                                        .takeIf { it in setOf("jpg", "jpeg", "png", "webp", "gif") } ?: "jpg"
+                                    val mime = when (ext) {
+                                        "png" -> "image/png"
+                                        "webp" -> "image/webp"
+                                        "gif" -> "image/gif"
+                                        else -> "image/jpeg"
+                                    }
+                                    val href = "images/ill_%04d.%s".format(Locale.US, illCounter, ext)
+                                    zos.putNextEntry(ZipEntry("OEBPS/$href"))
+                                    imgFile.inputStream().use { it.copyTo(zos) }
+                                    zos.closeEntry()
+                                    Triple("ill$illCounter", href, mime)
+                                }
+                                """  <div class="illus"><img src="${meta.second}" alt="Illustration"/></div>"""
+                            } else {
+                                ""
+                            }
+                        } else {
+                            val escaped = esc(p).replace("\n", "<br/>")
+                            "  <p>$escaped</p>"
+                        }
                     }
                 }
                 writeTextEntry(
@@ -204,6 +241,9 @@ $ncxPoints
                 if (coverFile != null && coverExt != null) {
                     appendLine("""    <item id="cover-image" href="cover.$coverExt" media-type="$coverMime" properties="cover-image"/>""")
                     appendLine("""    <item id="cover-page" href="cover.xhtml" media-type="application/xhtml+xml"/>""")
+                }
+                embeddedImages.values.forEach { (id, href, mime) ->
+                    appendLine("""    <item id="$id" href="$href" media-type="$mime"/>""")
                 }
                 chapterFiles.forEach { (file, _, id) ->
                     appendLine("""    <item id="$id" href="$file" media-type="application/xhtml+xml"/>""")

@@ -164,13 +164,39 @@ object EpubImporter {
 
                 val now = System.currentTimeMillis()
                 val chapters = mutableListOf<Chapter>()
+                val imagesDir = File(mangaDir, "images").apply { mkdirs() }
+                val extractedImages = HashMap<String, String>()
+                var imgCounter = 0
                 var chapterIndex = 0
+
+                fun extractZipImage(chapterDir: String, rawSrc: String): String? {
+                    val clean = rawSrc.substringBefore('#').substringBefore('?').trim()
+                    if (clean.isBlank() || clean.startsWith("data:", true) || clean.startsWith("http", true)) return null
+                    val zipPath = normalizeZipPath(resolveRelative(chapterDir, decodeHref(clean)))
+                    extractedImages[zipPath]?.let { return it }
+                    val entry = entriesByPath[zipPath] ?: return null
+                    val ext = zipPath.substringAfterLast('.', "jpg")
+                        .lowercase(Locale.US)
+                        .takeIf { it in setOf("jpg", "jpeg", "png", "webp", "gif") } ?: "jpg"
+                    imgCounter++
+                    val dest = File(imagesDir, "img_%04d.%s".format(Locale.US, imgCounter, ext))
+                    return runCatching {
+                        zip.getInputStream(entry).use { src ->
+                            dest.outputStream().use { dst -> src.copyTo(dst) }
+                        }
+                        if (dest.length() > 0L) {
+                            extractedImages[zipPath] = dest.absolutePath
+                            dest.absolutePath
+                        } else null
+                    }.getOrNull()
+                }
 
                 spinePaths.forEach { rawPath ->
                     val normPath = normalizeZipPath(rawPath)
+                    val chapterDir = normPath.substringBeforeLast('/', "")
                     val html = readEntryText(normPath) ?: return@forEach
                     val doc = Jsoup.parse(html)
-                    val paragraphs = extractParagraphs(doc)
+                    val paragraphs = extractParagraphs(doc) { rawSrc -> extractZipImage(chapterDir, rawSrc) }
                     if (paragraphs.isEmpty()) return@forEach
 
                     chapterIndex++
@@ -218,12 +244,16 @@ object EpubImporter {
         }
     }
 
-    private fun extractParagraphs(doc: Document): List<String> {
+    private fun extractParagraphs(
+        doc: Document,
+        resolveImage: (String) -> String?
+    ): List<String> {
         doc.select("script, style, nav, head").remove()
         val body = doc.body() ?: return emptyList()
         val result = mutableListOf<String>()
+        val emittedImgs = HashSet<String>()
 
-        fun emit(raw: String) {
+        fun emitText(raw: String) {
             val cleaned = raw
                 .replace('\u00A0', ' ')
                 .replace(Regex("[ \\t\\r]+"), " ")
@@ -231,16 +261,34 @@ object EpubImporter {
             if (cleaned.isNotBlank()) result += cleaned
         }
 
-        val blocks = body.select("h1, h2, h3, h4, p, li, blockquote, pre")
+        fun emitImg(el: Element) {
+            val src = el.attr("src").ifBlank {
+                el.attr("xlink:href").ifBlank { el.attr("href") }
+            }
+            val saved = resolveImage(src) ?: return
+            if (emittedImgs.add(saved)) {
+                result += "[[IMG:$saved]]"
+            }
+        }
+
+        val blocks = body.select("h1, h2, h3, h4, p, li, blockquote, pre, img, image")
         if (blocks.isNotEmpty()) {
             blocks.forEach { el ->
+                val tag = el.tagName().lowercase(Locale.US)
+                if (tag == "img" || tag == "image") {
+                    emitImg(el)
+                    return@forEach
+                }
                 if (el.parents().any { it.tagName() in setOf("p", "li", "blockquote", "pre") }) return@forEach
+                // Emit any inline images inside this block in order
+                el.select("img, image").forEach { emitImg(it) }
                 val text = elementTextWithBreaks(el)
-                text.split('\n').forEach { emit(it) }
+                text.split('\n').forEach { emitText(it) }
             }
         }
         if (result.isEmpty()) {
-            elementTextWithBreaks(body).split('\n').forEach { emit(it) }
+            body.select("img, image").forEach { emitImg(it) }
+            elementTextWithBreaks(body).split('\n').forEach { emitText(it) }
         }
         return result
     }

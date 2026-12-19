@@ -147,12 +147,30 @@ private abstract class BaseNovelSource : NovelSource {
                 out += cleaned
             }
         }
-        val ps = clone.select("p, h1, h2, h3, blockquote")
+        val emittedImgs = HashSet<String>()
+        fun addImg(el: Element) {
+            val url = imgSrc(el)
+            if (url.startsWith("http") &&
+                !url.contains("avatar", true) &&
+                !url.contains("logo", true) &&
+                !url.contains("emoji", true) &&
+                !url.contains("icon", true) &&
+                emittedImgs.add(url)
+            ) {
+                out += "[[IMG:$url]]"
+            }
+        }
+        val ps = clone.select("p, h1, h2, h3, blockquote, img")
         if (ps.isNotEmpty()) {
             ps.forEach { p ->
-                val c = p.clone()
-                c.select("br").after("\\n")
-                c.text().replace("\\n", "\n").split('\n').forEach { addClean(it) }
+                if (p.tagName().equals("img", ignoreCase = true)) {
+                    addImg(p)
+                } else {
+                    p.select("img").forEach { addImg(it) }
+                    val c = p.clone()
+                    c.select("br").after("\\n")
+                    c.text().replace("\\n", "\n").split('\n').forEach { addClean(it) }
+                }
             }
         }
         if (out.isEmpty()) {

@@ -2598,6 +2598,35 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun addStudioChapterImage(mangaId: String, uri: Uri, onSaved: (String) -> Unit) {
+        viewModelScope.launch {
+            val savedPath = withContext(Dispatchers.IO) {
+                runCatching {
+                    val resolver = getApplication<Application>().contentResolver
+                    val mime = resolver.getType(uri).orEmpty()
+                    val ext = when {
+                        mime.contains("png") -> "png"
+                        mime.contains("webp") -> "webp"
+                        mime.contains("gif") -> "gif"
+                        else -> "jpg"
+                    }
+                    val dir = File(getApplication<Application>().filesDir, "library/$mangaId/images").apply { mkdirs() }
+                    val dest = File(dir, "ill_${System.currentTimeMillis()}.$ext")
+                    resolver.openInputStream(uri)?.use { input ->
+                        dest.outputStream().use { input.copyTo(it) }
+                    }
+                    if (dest.length() > 0L) dest.absolutePath else ""
+                }.getOrDefault("")
+            }
+            if (savedPath.isNotBlank()) {
+                refreshStorage()
+                onSaved(savedPath)
+            } else {
+                _message.emit("Couldn't import that image.")
+            }
+        }
+    }
+
     private fun copyStudioCover(mangaId: String, uri: Uri): String {
         return runCatching {
             val resolver = getApplication<Application>().contentResolver
