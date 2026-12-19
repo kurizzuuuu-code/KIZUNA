@@ -145,10 +145,11 @@ class KizunaRepository(private val context: Context) {
     private fun persistNow(value: PersistedState) {
         runCatching {
             stateFile.parentFile?.mkdirs()
+            val json = gson.toJson(value)
             val tmp = File(stateFile.parentFile, "library.json.tmp")
-            tmp.writeText(gson.toJson(value))
+            tmp.writeText(json)
             if (!tmp.renameTo(stateFile)) {
-                stateFile.writeText(gson.toJson(value))
+                stateFile.writeText(json)
                 tmp.delete()
             }
         }
@@ -567,7 +568,23 @@ class KizunaRepository(private val context: Context) {
         totalPages: Int = 0,
         markRead: Boolean = false,
         recordHistory: Boolean = true
-    ) = update { current ->
+    ) {
+        // Fast-path: skip disk write when page, read status, and top history entry haven't changed
+        val snap = _state.value
+        val curManga = snap.library.firstOrNull { it.id == mangaId }
+        val curCh = curManga?.chapters?.firstOrNull { it.id == chapterId }
+        if (curCh != null) {
+            val eff = maxOf(curCh.pageCount, totalPages)
+            val safe = if (eff > 0) page.coerceIn(0, eff - 1) else page.coerceAtLeast(0)
+            val willBeRead = curCh.read || markRead || (eff > 0 && safe >= eff - 1)
+            val sameHint = curCh.pages.isNotEmpty() || eff <= curCh.pageCountHint
+            val sameHistory = !recordHistory ||
+                (snap.history.firstOrNull()?.let { it.mangaId == mangaId && it.chapterId == chapterId } == true)
+            if (curCh.lastPage == safe && curCh.read == willBeRead && sameHint && sameHistory) {
+                return
+            }
+        }
+        update { current ->
         val now = System.currentTimeMillis()
         val library = current.library.map { manga ->
             if (manga.id != mangaId) manga else {
@@ -603,6 +620,7 @@ class KizunaRepository(private val context: Context) {
             current.history
         }
         current.copy(library = library, history = history)
+        }
     }
 
     suspend fun clearHistory() = update { it.copy(history = emptyList()) }

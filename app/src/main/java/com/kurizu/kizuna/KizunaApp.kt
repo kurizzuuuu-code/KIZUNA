@@ -46,12 +46,13 @@ class KizunaApp : Application(), ImageLoaderFactory {
                     }
                     chain.proceed(builder.build())
                 }
+                .connectionPool(okhttp3.ConnectionPool(10, 5, TimeUnit.MINUTES))
                 .retryOnConnectionFailure(true)
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)
                 .build()
         }
-        .allowHardware(false)
+        .allowHardware(true)
         .crossfade(220)
         .memoryCache {
             MemoryCache.Builder(this)

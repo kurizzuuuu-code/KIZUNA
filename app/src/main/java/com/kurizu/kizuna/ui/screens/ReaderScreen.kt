@@ -193,7 +193,7 @@ fun ReaderScreen(
             onBack = onBack,
             onOpenReader = onOpenReader,
             onEditChapter = if (manga.source == "studio") {
-                { onOpenWriter(manga.id, chapter.id) }
+                { activeChId -> onOpenWriter(manga.id, activeChId) }
             } else null
         )
         return
