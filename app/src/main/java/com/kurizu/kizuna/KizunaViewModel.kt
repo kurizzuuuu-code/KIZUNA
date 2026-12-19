@@ -51,6 +51,13 @@ data class BrowseUiState(
     val endReached: Boolean = false
 )
 
+data class NovelIllustration(
+    val chapterId: String,
+    val chapterTitle: String,
+    val chapterNumber: String,
+    val src: String
+)
+
 data class RemotePreviewInfo(
     val chapterCount: Int? = null,
     val latestChapter: String? = null,
@@ -1228,6 +1235,35 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             false
         }
     }
+
+    suspend fun novelIllustrationsFor(mangaId: String): List<NovelIllustration> =
+        withContext(Dispatchers.IO) {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@withContext emptyList()
+            val out = mutableListOf<NovelIllustration>()
+            val seen = HashSet<String>()
+            val imgRegex = Regex("""\[\[IMG:([^\]]+)\]\]""")
+            val cacheRoot = File(getApplication<Application>().cacheDir, "kizuna-novels/$mangaId")
+            manga.readingOrderChapters.forEach { ch ->
+                val offlineFile = ch.pages.firstOrNull()?.takeIf { it.isNotBlank() }?.let { File(it) }
+                    ?.takeIf { it.isFile }
+                val file = offlineFile ?: File(cacheRoot, "${ch.id}.txt").takeIf { it.isFile }
+                if (file != null) {
+                    val text = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
+                    imgRegex.findAll(text).forEach { m ->
+                        val src = m.groupValues[1].trim()
+                        if (src.isNotBlank() && seen.add(src)) {
+                            out += NovelIllustration(
+                                chapterId = ch.id,
+                                chapterTitle = ch.title,
+                                chapterNumber = ch.number,
+                                src = src
+                            )
+                        }
+                    }
+                }
+            }
+            out
+        }
 
     suspend fun novelParagraphsFor(mangaId: String, chapterId: String): Result<List<String>> =
         withContext(Dispatchers.IO) {

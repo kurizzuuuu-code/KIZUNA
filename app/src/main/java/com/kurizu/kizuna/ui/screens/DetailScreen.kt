@@ -5,6 +5,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +35,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
@@ -53,6 +60,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -60,7 +68,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,7 +81,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
 import com.kurizu.kizuna.KizunaViewModel
+import com.kurizu.kizuna.NovelIllustration
 import com.kurizu.kizuna.SourceSearchResult
 import com.kurizu.kizuna.data.Chapter
 import com.kurizu.kizuna.data.Manga
@@ -85,6 +100,7 @@ import com.kurizu.kizuna.ui.components.PixelTextField
 import com.kurizu.kizuna.ui.components.ScreenHeader
 import com.kurizu.kizuna.ui.components.Sticker
 import com.kurizu.kizuna.ui.components.WindowCard
+import com.kurizu.kizuna.ui.components.imageModel
 import com.kurizu.kizuna.ui.components.relativeTime
 import com.kurizu.kizuna.ui.components.sourceLabel
 import com.kurizu.kizuna.ui.components.statusLabel
@@ -140,6 +156,9 @@ fun DetailScreen(
     var confirmDelete by remember { mutableStateOf(false) }
     var showCategories by remember { mutableStateOf(false) }
     var showMigrate by remember { mutableStateOf(false) }
+    var detailTab by remember(manga.id) { mutableStateOf("chapters") } // "chapters" or "gallery"
+    var illustrations by remember(manga.id) { mutableStateOf<List<NovelIllustration>>(emptyList()) }
+    var lightboxIdx by remember { mutableStateOf<Int?>(null) }
 
     val downloads by vm.downloads.collectAsStateWithLifecycle()
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
@@ -151,6 +170,11 @@ fun DetailScreen(
     }
     val isStudio = manga.source == "studio"
     val isNovel = manga.source == "epub" || isStudio || manga.source.startsWith("novel:")
+    LaunchedEffect(manga.id, manga.chapters, isNovel) {
+        if (isNovel) {
+            illustrations = vm.novelIllustrationsFor(manga.id)
+        }
+    }
     val undownloadedCount = remember(manga.chapters, manga.source) {
         manga.chapters.count { ch ->
             ch.pages.isEmpty() && (
@@ -468,36 +492,112 @@ fun DetailScreen(
         }
 
         item {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "chapters",
-                    fontFamily = ChangoFamily,
-                    fontSize = 24.sp,
-                    color = Paper
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    "${sorted.size}",
-                    fontFamily = SilkscreenFamily,
-                    fontSize = 9.sp,
-                    color = Lilac
-                )
-                Spacer(Modifier.weight(1f))
-                KizunaChip(
-                    text = if (manga.chapterOrder == "desc") "newest ↑" else "oldest ↓",
-                    selected = manga.chapterOrder == "desc",
-                    onClick = {
-                        vm.setChapterOrder(manga.id, if (manga.chapterOrder == "desc") "asc" else "desc")
+            Column(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                if (isNovel) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        KizunaChip(
+                            text = "chapters (${sorted.size})",
+                            selected = detailTab == "chapters"
+                        ) { detailTab = "chapters" }
+                        KizunaChip(
+                            text = "gallery (${illustrations.size})",
+                            selected = detailTab == "gallery"
+                        ) { detailTab = "gallery" }
+                        Spacer(Modifier.weight(1f))
+                        if (detailTab == "chapters") {
+                            KizunaChip(
+                                text = if (manga.chapterOrder == "desc") "newest ↑" else "oldest ↓",
+                                selected = manga.chapterOrder == "desc",
+                                onClick = {
+                                    vm.setChapterOrder(manga.id, if (manga.chapterOrder == "desc") "asc" else "desc")
+                                }
+                            )
+                        }
                     }
-                )
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "chapters",
+                            fontFamily = ChangoFamily,
+                            fontSize = 24.sp,
+                            color = Paper
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "${sorted.size}",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 9.sp,
+                            color = Lilac
+                        )
+                        Spacer(Modifier.weight(1f))
+                        KizunaChip(
+                            text = if (manga.chapterOrder == "desc") "newest ↑" else "oldest ↓",
+                            selected = manga.chapterOrder == "desc",
+                            onClick = {
+                                vm.setChapterOrder(manga.id, if (manga.chapterOrder == "desc") "asc" else "desc")
+                            }
+                        )
+                    }
+                }
             }
         }
 
+        if (isNovel && detailTab == "gallery") {
+            if (illustrations.isEmpty()) {
+                item {
+                    EmptyState(
+                        title = "no illustrations yet",
+                        body = "Open or download chapters that contain artwork—or insert images in the Novel Writer—and every illustration will appear here."
+                    )
+                }
+            } else {
+                val rows = illustrations.chunked(2)
+                itemsIndexed(rows, key = { idx, _ -> "gal#$idx" }) { rowIdx, pair ->
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        pair.forEachIndexed { colIdx, ill ->
+                            val globalIdx = rowIdx * 2 + colIdx
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .aspectRatio(0.72f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(InkSoft)
+                                    .border(2.5.dp, Ink, RoundedCornerShape(12.dp))
+                                    .clickable { lightboxIdx = globalIdx }
+                            ) {
+                                CoverArt(ill.src, Modifier.fillMaxSize(), ill.chapterTitle)
+                                Text(
+                                    "ch ${ill.chapterNumber.ifBlank { "?" }}",
+                                    fontFamily = SilkscreenFamily,
+                                    fontSize = 7.sp,
+                                    color = Ink,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(6.dp)
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(LocalAccent.current)
+                                        .border(1.5.dp, Ink, RoundedCornerShape(5.dp))
+                                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (pair.size == 1) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        } else {
         itemsIndexed(sorted, key = { index, chapter -> "${chapter.id}#$index" }) { _, chapter ->
             val isActive = downloads?.currentChapterId == chapter.id
             val isQueued = chapter.id in (downloads?.queuedChapterIds ?: emptySet())
@@ -539,6 +639,7 @@ fun DetailScreen(
                         )
                     }
                 }
+        }
 
                 item {
                     Box(
@@ -609,6 +710,136 @@ fun DetailScreen(
                 }
             }
         )
+    }
+
+    lightboxIdx?.let { idx ->
+        val item = illustrations.getOrNull(idx)
+        if (item != null) {
+            val ctx = LocalContext.current
+            var scale by remember(item.src) { mutableFloatStateOf(1f) }
+            var offset by remember(item.src) { mutableStateOf(Offset.Zero) }
+            Dialog(
+                onDismissRequest = { lightboxIdx = null },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.96f))
+                        .pointerInput(item.src) {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (scale > 1.2f) {
+                                        scale = 1f
+                                        offset = Offset.Zero
+                                    } else {
+                                        scale = 2.4f
+                                    }
+                                }
+                            )
+                        }
+                        .pointerInput(item.src) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val zoom = event.calculateZoom()
+                                    val pan = event.calculatePan()
+                                    if (zoom != 1f || scale > 1f) {
+                                        scale = (scale * zoom).coerceIn(1f, 4f)
+                                        if (scale > 1f) {
+                                            offset = Offset(
+                                                (offset.x + pan.x).coerceIn(-600f, 600f),
+                                                (offset.y + pan.y).coerceIn(-800f, 800f)
+                                            )
+                                        } else {
+                                            offset = Offset.Zero
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        }
+                ) {
+                    AsyncImage(
+                        model = imageModel(ctx, item.src),
+                        contentDescription = item.chapterTitle,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offset.x,
+                                translationY = offset.y
+                            )
+                    )
+                    Row(
+                        Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                item.chapterTitle,
+                                fontFamily = QuicksandFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = Paper,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "illustration ${idx + 1} of ${illustrations.size}",
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 7.sp,
+                                color = Lilac
+                            )
+                        }
+                        IconButtonPixel(
+                            icon = Icons.Default.Close,
+                            contentDescription = "Close",
+                            accent = Mist,
+                            onClick = { lightboxIdx = null }
+                        )
+                    }
+                    Row(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 24.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (idx > 0) {
+                            IconButtonPixel(
+                                icon = Icons.Default.ChevronLeft,
+                                contentDescription = "Previous illustration",
+                                accent = Mist,
+                                onClick = { lightboxIdx = idx - 1 }
+                            )
+                        }
+                        PixelButton(
+                            text = "open chapter",
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            lightboxIdx = null
+                            onOpenReader(manga.id, item.chapterId)
+                        }
+                        if (idx < illustrations.lastIndex) {
+                            IconButtonPixel(
+                                icon = Icons.Default.ChevronRight,
+                                contentDescription = "Next illustration",
+                                accent = LocalAccent.current,
+                                onClick = { lightboxIdx = idx + 1 }
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (showMigrate) {
