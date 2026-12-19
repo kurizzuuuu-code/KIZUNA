@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -501,26 +502,11 @@ fun NovelReaderScreen(
                         }
 
                         is NovelFeedItem.ImageBlock -> {
-                            Box(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(mutedColor.copy(alpha = 0.12f))
-                                    .clickable { lightboxImage = item.src },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                AsyncImage(
-                                    model = imageModel(context, item.src),
-                                    contentDescription = "Novel illustration",
-                                    contentScale = ContentScale.FillWidth,
-                                    placeholder = ColorPainter(mutedColor.copy(alpha = 0.15f)),
-                                    error = ColorPainter(mutedColor.copy(alpha = 0.2f)),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 120.dp)
-                                )
-                            }
+                            NovelInlineIllustration(
+                                src = item.src,
+                                mutedColor = mutedColor,
+                                onClick = { lightboxImage = item.src }
+                            )
                         }
 
                         is NovelFeedItem.TextBlock -> {
@@ -1170,7 +1156,17 @@ fun NovelReaderScreen(
                 contentAlignment = Alignment.Center
             ) {
                 AsyncImage(
-                    model = imageModel(context, imgSrc),
+                    model = coil.request.ImageRequest.Builder(context)
+                        .data(
+                            when {
+                                imgSrc.startsWith("http") -> imgSrc
+                                else -> java.io.File(imgSrc)
+                            }
+                        )
+                        .size(coil.size.Size(coil.size.Dimension(2048), coil.size.Dimension(4096)))
+                        .scale(coil.size.Scale.FIT)
+                        .allowHardware(false)
+                        .build(),
                     contentDescription = "Zoomed illustration",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
@@ -1197,5 +1193,76 @@ fun NovelReaderScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NovelInlineIllustration(
+    src: String,
+    mutedColor: Color,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val initialRatio = remember(src) {
+        if (src.startsWith("http") || src.isBlank()) null
+        else runCatching {
+            val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(src, opts)
+            if (opts.outWidth > 0 && opts.outHeight > 0) {
+                (opts.outWidth.toFloat() / opts.outHeight.toFloat()).coerceIn(0.25f, 4f)
+            } else null
+        }.getOrNull()
+    }
+    var aspectRatio by remember(src) { mutableStateOf(initialRatio) }
+
+    val request = remember(src) {
+        val data: Any = when {
+            src.startsWith("asset:") -> "file:///android_asset/" + src.removePrefix("asset:")
+            src.startsWith("http") -> src
+            src.isBlank() -> ""
+            else -> java.io.File(src)
+        }
+        coil.request.ImageRequest.Builder(context)
+            .data(data)
+            .size(coil.size.Size(coil.size.Dimension(1600), coil.size.Dimension(4096)))
+            .scale(coil.size.Scale.FIT)
+            .allowHardware(false)
+            .crossfade(false)
+            .build()
+    }
+
+    val boxMod = if (aspectRatio != null) {
+        Modifier
+            .fillMaxWidth()
+            .aspectRatio(aspectRatio!!)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .height(280.dp)
+    }
+
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(mutedColor.copy(alpha = 0.12f))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        AsyncImage(
+            model = request,
+            contentDescription = "Novel illustration",
+            contentScale = ContentScale.Fit,
+            placeholder = ColorPainter(mutedColor.copy(alpha = 0.15f)),
+            error = ColorPainter(mutedColor.copy(alpha = 0.22f)),
+            onSuccess = { state ->
+                val sz = state.painter.intrinsicSize
+                if (sz.width > 0f && sz.height > 0f) {
+                    aspectRatio = (sz.width / sz.height).coerceIn(0.25f, 4f)
+                }
+            },
+            modifier = boxMod
+        )
     }
 }
