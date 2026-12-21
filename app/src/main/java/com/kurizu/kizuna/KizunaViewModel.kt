@@ -304,6 +304,28 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun importPdf(uri: Uri) {
+        viewModelScope.launch {
+            _busy.value = "reading your pdf..."
+            try {
+                val result = repo.importPdf(uri)
+                if (result.added.isNotEmpty()) {
+                    val book = result.added.first()
+                    val detail = if (book.isNovel) "${book.chapters.size} chapters"
+                    else "${book.chapters.firstOrNull()?.pageCount ?: 0} pages"
+                    _message.emit("Added “${book.title}” · $detail ♡")
+                } else {
+                    _message.emit(result.message ?: "That PDF couldn't be imported.")
+                }
+            } catch (t: Throwable) {
+                _message.emit(friendlyError(t))
+            } finally {
+                _busy.value = null
+                refreshStorage()
+            }
+        }
+    }
+
     fun importTree(uri: Uri) {
         viewModelScope.launch {
             _busy.value = "digging through your folder..."

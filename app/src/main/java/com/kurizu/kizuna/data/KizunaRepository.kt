@@ -169,8 +169,12 @@ class KizunaRepository(private val context: Context) {
 
     suspend fun importCbz(uri: Uri): ImportResult = withContext(Dispatchers.IO) {
         val name = queryDisplayName(uri) ?: "imported_manga.cbz"
-        if (name.lowercase(Locale.US).endsWith(".epub")) {
+        val low = name.lowercase(Locale.US)
+        if (low.endsWith(".epub")) {
             return@withContext importEpub(uri)
+        }
+        if (low.endsWith(".pdf")) {
+            return@withContext importPdf(uri)
         }
         val title = cleanTitle(name)
         val manga = importCbzInternal(uri, title)
@@ -195,6 +199,20 @@ class KizunaRepository(private val context: Context) {
         } else {
             File(context.filesDir, "library/${novel.id}").deleteRecursively()
             ImportResult(failed = 1, message = "That light novel is already on your shelf.")
+        }
+    }
+
+    suspend fun importPdf(uri: Uri): ImportResult = withContext(Dispatchers.IO) {
+        val name = queryDisplayName(uri) ?: "imported_book.pdf"
+        val title = cleanTitle(name)
+        val book = PdfImporter.importPdf(context, uri, title)
+        if (book == null) {
+            ImportResult(failed = 1, message = "That PDF couldn't be imported.")
+        } else if (addManga(book)) {
+            ImportResult(added = listOf(book))
+        } else {
+            File(context.filesDir, "library/${book.id}").deleteRecursively()
+            ImportResult(failed = 1, message = "That title is already on your shelf.")
         }
     }
 

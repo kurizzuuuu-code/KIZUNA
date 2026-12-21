@@ -128,6 +128,9 @@ fun KizunaRoot(vm: KizunaViewModel) {
     val epubPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let { vm.importEpub(it) }
     }
+    val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { vm.importPdf(it) }
+    }
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         uri?.let { vm.importTree(it) }
     }
@@ -195,6 +198,9 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                             "*/*"
                                         )
                                     )
+                                },
+                                onImportPdf = {
+                                    pdfPicker.launch(arrayOf("application/pdf"))
                                 },
                                 onImportFolder = { folderPicker.launch(null) },
                                 onWriteNovel = { showNewNovelDialog = true },

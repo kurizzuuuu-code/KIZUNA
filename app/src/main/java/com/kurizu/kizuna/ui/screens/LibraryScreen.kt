@@ -107,6 +107,7 @@ fun LibraryScreen(
     onBrowse: () -> Unit,
     onImportCbz: () -> Unit,
     onImportEpub: () -> Unit = {},
+    onImportPdf: () -> Unit = {},
     onImportFolder: () -> Unit,
     onWriteNovel: () -> Unit = {},
     onChangeSort: (String, Boolean) -> Unit = { _, _ -> },
@@ -217,6 +218,10 @@ fun LibraryScreen(
                         ShelfMenuItem(Icons.Default.MenuBook, "import an epub (light novel)") {
                             menuOpen = false
                             onImportEpub()
+                        }
+                        ShelfMenuItem(Icons.Default.InsertDriveFile, "import a pdf (novel / manga)") {
+                            menuOpen = false
+                            onImportPdf()
                         }
                         ShelfMenuItem(Icons.Default.FolderOpen, "import a folder") {
                             menuOpen = false
@@ -728,7 +733,11 @@ private fun ContinueCard(
                 PixelProgress(chapter.progress, height = 10.dp)
                 Spacer(Modifier.height(5.dp))
                 Text(
-                    "${chapter.pageCount} pages · ${manga.readCount}/${manga.chapters.size} chapters done",
+                    if (manga.isNovel) {
+                        "${manga.readCount}/${manga.chapters.size} chapters done"
+                    } else {
+                        "${chapter.pageCount} pages · ${manga.readCount}/${manga.chapters.size} chapters done"
+                    },
                     fontFamily = SilkscreenFamily,
                     fontSize = 7.sp,
                     color = palette.cardTextSoft,

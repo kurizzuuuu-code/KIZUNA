@@ -814,7 +814,7 @@ private fun SourceBrowser(
             .orEmpty()
     }
     val browseState = if (extensionMode || novelMode) vm.extensionBrowse.collectAsStateWithLifecycle().value else vm.browse.collectAsStateWithLifecycle().value
-    val localTitles = remember(state.library) { state.library.filter { it.source == "local" || it.source == "epub" } }
+    val localTitles = remember(state.library) { state.library.filter { it.source == "local" || it.source == "epub" || it.source == "studio" } }
     var query by rememberSaveable(activeSourceId) { mutableStateOf("") }
     var selected by remember { mutableStateOf<RemoteManga?>(null) }
 
