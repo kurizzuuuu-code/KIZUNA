@@ -1,5 +1,8 @@
 package com.kurizu.kizuna.ui.screens
 
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -82,6 +85,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -171,6 +178,7 @@ fun NovelReaderScreen(
     onEditChapter: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
@@ -183,7 +191,7 @@ fun NovelReaderScreen(
     var loadingNext by remember(chapter.id) { mutableStateOf(false) }
     var nextError by remember(chapter.id) { mutableStateOf<String?>(null) }
 
-    var chrome by remember { mutableStateOf(true) }
+    var chrome by remember { mutableStateOf(false) }
     var showChapters by remember { mutableStateOf(false) }
     var showTypography by remember { mutableStateOf(false) }
     var showSearch by remember { mutableStateOf(false) }
@@ -191,6 +199,50 @@ fun NovelReaderScreen(
     var searchMatchIdx by remember(chapter.id, searchQuery) { mutableIntStateOf(0) }
     var lightboxImage by remember { mutableStateOf<String?>(null) }
     var selectedParagraph by remember { mutableStateOf<Triple<String, Int, String>?>(null) } // (chapterId, idx, text)
+
+    // Live clock & phone battery percentage for the Moon+ Reader mini bottom bar
+    var clockText by remember { mutableStateOf("") }
+    var batteryPct by remember { mutableIntStateOf(-1) }
+    var batteryCharging by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        val timeFmt = java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault())
+        while (true) {
+            clockText = timeFmt.format(java.util.Date())
+            val intent = runCatching {
+                context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            }.getOrNull()
+            if (intent != null) {
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                if (level >= 0 && scale > 0) {
+                    batteryPct = (level * 100) / scale
+                }
+                batteryCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == BatteryManager.BATTERY_STATUS_FULL
+            }
+            delay(15_000)
+        }
+    }
+
+    // Re-enforce true immersive fullscreen (hide top status bar + bottom Android nav bar)
+    // whenever reading without chrome or after closing any dialog
+    LaunchedEffect(chrome, showChapters, showTypography, showSearch, lightboxImage, selectedParagraph) {
+        val activity = generateSequence(context) {
+            (it as? android.content.ContextWrapper)?.baseContext
+        }.filterIsInstance<android.app.Activity>().firstOrNull()
+        val window = activity?.window ?: return@LaunchedEffect
+        val controller = WindowCompat.getInsetsController(window, view)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (!chrome && !showSearch) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else if (!settings.readerFullscreen) {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
 
     // Initial chapter load
     LaunchedEffect(chapter.id, retryTick) {
@@ -445,8 +497,8 @@ fun NovelReaderScreen(
                 contentPadding = PaddingValues(
                     start = marginH.dp,
                     end = marginH.dp,
-                    top = 92.dp,
-                    bottom = 120.dp
+                    top = 36.dp,
+                    bottom = 64.dp
                 ),
                 verticalArrangement = Arrangement.spacedBy(paraGap.dp)
             ) {
@@ -594,15 +646,14 @@ fun NovelReaderScreen(
                 }
             }
 
-            // Moon+ Reader subtle mini status bar when chrome is hidden
+            // Moon+ Reader subtle mini status bar with live clock & battery %
             if (!chrome && settings.novelShowMiniBar) {
                 Column(
                     Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .background(bgColor.copy(alpha = 0.92f))
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .background(bgColor.copy(alpha = 0.94f))
+                        .padding(horizontal = 14.dp, vertical = 7.dp)
                 ) {
                     Box(
                         Modifier
@@ -618,7 +669,7 @@ fun NovelReaderScreen(
                                 .background(LocalAccent.current)
                         )
                     }
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(5.dp))
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -633,11 +684,19 @@ fun NovelReaderScreen(
                             modifier = Modifier.weight(1f)
                         )
                         Spacer(Modifier.width(8.dp))
+                        val sysInfo = buildString {
+                            append("ch ${activeGlobalIdx + 1}/${readingChapters.size} · $pct%")
+                            if (clockText.isNotBlank()) append(" · $clockText")
+                            if (batteryPct >= 0) {
+                                append(if (batteryCharging) " · ⚡$batteryPct%" else " · $batteryPct%")
+                            }
+                        }
                         Text(
-                            "ch ${activeGlobalIdx + 1}/${readingChapters.size} · $pct%",
+                            sysInfo,
                             fontFamily = SilkscreenFamily,
                             fontSize = 7.sp,
-                            color = mutedColor
+                            color = mutedColor,
+                            maxLines = 1
                         )
                     }
                 }
