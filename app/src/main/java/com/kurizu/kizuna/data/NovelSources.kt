@@ -43,12 +43,36 @@ object NovelSourceRegistry {
         ReadNovelFullSource(),
         FreeWebNovelSource(),
         LibReadSource(),
-        NovelFullSource(),
+        NovelFullSource("novel:novelfull", "NovelFull", "https://novelfull.net", "Built-in Light Novel source · classic catalogue"),
+        NovelFullSource("novel:novelfullcom", "NovelFull Classic", "https://novelfull.com", "Built-in Light Novel source · full archive mirror"),
         NovGoSource(),
+        NovelHallSource(),
         WuxiaBoxSource("novel:wuxiabox", "WuxiaBox", "https://www.wuxiabox.com", "Built-in Light Novel source · JP/KR/CN webnovels"),
         WuxiaBoxSource("novel:fanmtl", "FanMTL", "https://www.fanmtl.com", "Built-in Light Novel source · webnovels & fanfics"),
         WuxiaBoxSource("novel:wuxiaspot", "WuxiaSpot", "https://www.wuxiaspot.com", "Built-in Light Novel source · huge translated archive")
     )
+
+    private val romajiAliases = mapOf(
+        "apothecary diaries" to "Kusuriya no Hitorigoto",
+        "classroom of the elite" to "Youkoso Jitsuryoku",
+        "eminence in shadow" to "Kage no Jitsuryokusha",
+        "that time i got reincarnated as a slime" to "Tensei Shitara Slime",
+        "tensura" to "Tensei Shitara Slime",
+        "jobless reincarnation" to "Mushoku Tensei",
+        "ascendance of a bookworm" to "Honzuki no Gekokujou",
+        "rising of the shield hero" to "Tate no Yuusha",
+        "so i'm a spider" to "Kumo Desu ga",
+        "re:zero" to "Re:Zero kara Hajimeru",
+        "konosuba" to "Kono Subarashii Sekai",
+        "danmachi" to "Dungeon ni Deai",
+        "oregairu" to "Yahari Ore no Seishun",
+        "roshidere" to "Tokidoki Bosotto"
+    )
+
+    fun romajiFallback(query: String): String? {
+        val low = query.trim().lowercase()
+        return romajiAliases.entries.firstOrNull { (en, _) -> en in low }?.value
+    }
 
     fun byId(id: String): NovelSource? = all.firstOrNull { it.id == id }
     fun isNovelSource(sourceId: String): Boolean = sourceId.startsWith("novel:")
@@ -216,6 +240,12 @@ private class NovelBinSource : BaseNovelSource() {
             )
         }.distinctBy { it.id }
         val hasNext = doc.selectFirst("ul.pagination li.next:not(.disabled) a, a[rel=next]") != null
+        if (items.isEmpty() && query.isNotBlank() && page == 1) {
+            val alt = NovelSourceRegistry.romajiFallback(query)
+            if (alt != null && !alt.equals(query, ignoreCase = true)) {
+                return browse(sort, alt, tag, page)
+            }
+        }
         return items to (hasNext && items.isNotEmpty())
     }
 
@@ -342,11 +372,12 @@ private class FreeWebNovelSource : BaseNovelSource() {
     }
 }
 
-private class NovelFullSource : BaseNovelSource() {
-    override val id = "novel:novelfull"
-    override val name = "NovelFull"
-    override val baseUrl = "https://novelfull.net"
-    override val subtitle = "Built-in Light Novel source · classic catalogue"
+private class NovelFullSource(
+    override val id: String = "novel:novelfull",
+    override val name: String = "NovelFull",
+    override val baseUrl: String = "https://novelfull.net",
+    override val subtitle: String = "Built-in Light Novel source · classic catalogue"
+) : BaseNovelSource() {
 
     override fun browse(sort: String, query: String, tag: String?, page: Int): Pair<List<RemoteManga>, Boolean> {
         val url = when {
@@ -466,6 +497,12 @@ private class ReadNovelFullSource : BaseNovelSource() {
             )
         }.distinctBy { it.id }
         val hasNext = doc.selectFirst("ul.pagination li.next:not(.disabled) a, a[rel=next]") != null
+        if (items.isEmpty() && query.isNotBlank() && page == 1) {
+            val alt = NovelSourceRegistry.romajiFallback(query)
+            if (alt != null && !alt.equals(query, ignoreCase = true)) {
+                return browse(sort, alt, tag, page)
+            }
+        }
         return items to (hasNext && items.isNotEmpty())
     }
 
@@ -626,6 +663,12 @@ private class NovGoSource : BaseNovelSource() {
             )
         }.distinctBy { it.id }
         val hasNext = doc.selectFirst("ul.pagination li.next:not(.disabled) a, a[rel=next]") != null
+        if (items.isEmpty() && query.isNotBlank() && page == 1) {
+            val alt = NovelSourceRegistry.romajiFallback(query)
+            if (alt != null && !alt.equals(query, ignoreCase = true)) {
+                return browse(sort, alt, tag, page)
+            }
+        }
         return items to (hasNext && items.isNotEmpty())
     }
 
@@ -767,5 +810,98 @@ private class WuxiaBoxSource(
     override fun fetchChapterText(chapterUrl: String): List<String> {
         val doc = fetchDoc(abs(chapterUrl))
         return extractParagraphs(doc.selectFirst(".chapter-content, #chapter-content"))
+    }
+}
+
+private class NovelHallSource : BaseNovelSource() {
+    override val id = "novel:novelhall"
+    override val name = "NovelHall"
+    override val baseUrl = "https://www.novelhall.com"
+    override val subtitle = "Built-in Light Novel source · fast clean reader"
+
+    override fun browse(sort: String, query: String, tag: String?, page: Int): Pair<List<RemoteManga>, Boolean> {
+        val url = when {
+            query.isNotBlank() -> "$baseUrl/index.php?s=so&module=book&keyword=${encode(query)}"
+            !tag.isNullOrBlank() -> "$baseUrl/genre/${tag.trim().lowercase().replace(' ', '_')}/"
+            else -> "$baseUrl/"
+        }
+        val doc = fetchDoc(url)
+        val items = if (query.isNotBlank()) {
+            doc.select("table tr, .section3 ul li, .type-list li").mapNotNull { row ->
+                val link = row.select("a[href]").firstOrNull { a ->
+                    val h = a.attr("href")
+                    h.matches(Regex("^/[a-zA-Z0-9_-]+-\\d+/$"))
+                } ?: return@mapNotNull null
+                val href = abs(link.attr("href"))
+                val title = link.text().trim()
+                if (href.isBlank() || title.isBlank()) return@mapNotNull null
+                RemoteManga(
+                    id = href,
+                    title = title,
+                    author = "",
+                    description = "",
+                    coverUrl = "",
+                    tags = listOf("Light Novel"),
+                    publicationStatus = "",
+                    year = ""
+                )
+            }.distinctBy { it.id }
+        } else {
+            doc.select("li.btm, .section1 li, .section2 li, .section3 li, a[href]").mapNotNull { el ->
+                val link = if (el.tagName() == "a") el else el.selectFirst("a[href]") ?: return@mapNotNull null
+                val rawHref = link.attr("href")
+                if (!rawHref.matches(Regex("^/[a-zA-Z0-9_-]+-\\d+/$"))) return@mapNotNull null
+                val href = abs(rawHref)
+                val title = link.text().trim()
+                if (title.length < 2) return@mapNotNull null
+                val cover = imgSrc(el.selectFirst("img"))
+                RemoteManga(
+                    id = href,
+                    title = title,
+                    author = "",
+                    description = "",
+                    coverUrl = cover,
+                    tags = listOf("Light Novel"),
+                    publicationStatus = "",
+                    year = ""
+                )
+            }.distinctBy { it.id }.take(40)
+        }
+        return items to false
+    }
+
+    override fun fetchDetail(novelUrl: String, fallback: RemoteManga?): NovelDetail {
+        val doc = fetchDoc(abs(novelUrl))
+        val title = doc.selectFirst(".book-info h1, h1")?.text()?.trim()?.ifBlank { null }
+            ?: fallback?.title ?: "Untitled Novel"
+        val cover = imgSrc(doc.selectFirst(".book-img img, img.cover")).ifBlank { fallback?.coverUrl.orEmpty() }
+        val desc = doc.selectFirst(".intro .js-close-wrap, .intro")?.text()?.trim().orEmpty()
+        var author = fallback?.author.orEmpty()
+        val tags = mutableListOf("Light Novel")
+        doc.select(".total span, .book-info span").forEach { sp ->
+            val t = sp.text().trim()
+            if (t.startsWith("Author", ignoreCase = true)) {
+                author = t.substringAfter(':').trim()
+            }
+        }
+        doc.select(".total a.red, .book-info a[href*=/genre/]").forEach { a ->
+            a.text().trim().takeIf { it.isNotBlank() }?.let { tags += it }
+        }
+        val chapters = doc.select("#morelist ul li a, .book-catalog ul li a").mapIndexedNotNull { idx, a ->
+            val href = abs(a.attr("href"))
+            val chTitle = a.text().trim()
+            if (href.isBlank() || chTitle.isBlank()) return@mapIndexedNotNull null
+            NovelChapterInfo(
+                url = href,
+                title = chTitle,
+                number = extractChapterNumber(chTitle) ?: (idx + 1).toString()
+            )
+        }.distinctBy { it.url }
+        return NovelDetail(title, author, desc, cover, "ongoing", tags.distinct().take(10), chapters)
+    }
+
+    override fun fetchChapterText(chapterUrl: String): List<String> {
+        val doc = fetchDoc(abs(chapterUrl))
+        return extractParagraphs(doc.selectFirst("#htmlContent, .entry-content"))
     }
 }
