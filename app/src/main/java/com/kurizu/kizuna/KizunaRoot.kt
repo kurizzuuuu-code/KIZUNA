@@ -198,6 +198,9 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                 },
                                 onImportFolder = { folderPicker.launch(null) },
                                 onWriteNovel = { showNewNovelDialog = true },
+                                onChangeSort = { sort, asc ->
+                                    vm.updateSettings { it.copy(librarySort = sort, librarySortAscending = asc) }
+                                },
                                 onDeleteMangas = { ids -> vm.deleteMangas(ids) },
                                 onDeleteDownloads = { ids -> vm.deleteDownloadsForMangas(ids) }
                             )

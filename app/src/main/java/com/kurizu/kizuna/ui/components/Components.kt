@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MenuBook
@@ -514,6 +515,8 @@ fun ScreenHeader(
 fun KizunaTopBar(
     modifier: Modifier = Modifier,
     onSearch: (() -> Unit)? = null,
+    onFilter: (() -> Unit)? = null,
+    filterActive: Boolean = false,
     onAdd: (() -> Unit)? = null
 ) {
     Row(
@@ -537,6 +540,15 @@ fun KizunaTopBar(
         }
         if (onSearch != null) {
             IconButtonPixel(Icons.Default.Search, "Search", accent = Mist, onClick = onSearch)
+        }
+        if (onFilter != null) {
+            Spacer(Modifier.width(8.dp))
+            IconButtonPixel(
+                icon = Icons.Default.FilterList,
+                contentDescription = "Filter & sort",
+                accent = if (filterActive) LocalAccent.current else Mist,
+                onClick = onFilter
+            )
         }
         if (onAdd != null) {
             Spacer(Modifier.width(8.dp))

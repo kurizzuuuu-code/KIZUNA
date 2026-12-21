@@ -10,6 +10,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -61,6 +64,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.kurizu.kizuna.data.Category
 import com.kurizu.kizuna.data.Chapter
 import com.kurizu.kizuna.data.Manga
 import com.kurizu.kizuna.data.PersistedState
@@ -103,6 +109,7 @@ fun LibraryScreen(
     onImportEpub: () -> Unit = {},
     onImportFolder: () -> Unit,
     onWriteNovel: () -> Unit = {},
+    onChangeSort: (String, Boolean) -> Unit = { _, _ -> },
     onDeleteMangas: (Set<String>) -> Unit,
     onDeleteDownloads: (Set<String>) -> Unit
 ) {
@@ -112,6 +119,7 @@ fun LibraryScreen(
     var filter by rememberSaveable { mutableStateOf("all") }
     var categoryFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
+    var showFilterSheet by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmAction by remember { mutableStateOf<String?>(null) } // "manga" or "chapters"
 
@@ -175,6 +183,8 @@ fun LibraryScreen(
         else -> GridCells.Adaptive(minSize = 138.dp)
     }
 
+    val hasExtraFilters = filter != "all" || categoryFilter != null
+
     Column(
         Modifier
             .fillMaxSize()
@@ -184,6 +194,8 @@ fun LibraryScreen(
             Box {
                 KizunaTopBar(
                     onSearch = { searchOpen = !searchOpen },
+                    onFilter = { showFilterSheet = true },
+                    filterActive = hasExtraFilters,
                     onAdd = { menuOpen = true }
                 )
                 Box(
@@ -303,6 +315,44 @@ fun LibraryScreen(
                     }
                 )
             }
+            if (!selectionMode) {
+                Spacer(Modifier.height(8.dp))
+                val palette = LocalKizunaPalette.current
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.chipBg)
+                        .border(2.dp, palette.border, RoundedCornerShape(12.dp))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    listOf(
+                        Triple("all", "all", library.size),
+                        Triple("manga", "manga", mangaCount),
+                        Triple("novels", "novels", novelCount)
+                    ).forEach { (key, label, count) ->
+                        val active = typeFilter == key
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (active) LocalAccent.current else androidx.compose.ui.graphics.Color.Transparent)
+                                .clickable { typeFilter = key }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "$label ($count)",
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 8.sp,
+                                color = if (active) Ink else palette.chipText,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(6.dp))
         }
 
@@ -320,51 +370,24 @@ fun LibraryScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Column {
+                if (hasExtraFilters) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         Row(
-                            Modifier.horizontalScroll(rememberScrollState()),
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            listOf(
-                                "all" to "all (${library.size})",
-                                "manga" to "manga ($mangaCount)",
-                                "novels" to "novels ($novelCount)"
-                            ).forEach { (key, label) ->
-                                KizunaChip(label, selected = typeFilter == key) { typeFilter = key }
+                            if (filter != "all") {
+                                KizunaChip(
+                                    text = if (filter == "completed") "done ×" else "$filter ×",
+                                    selected = true
+                                ) { filter = "all" }
+                            }
+                            categoryFilter?.let { catId ->
+                                val catName = state.categories.firstOrNull { it.id == catId }?.name ?: "category"
+                                KizunaChip(text = "$catName ×", selected = true) { categoryFilter = null }
                             }
                         }
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            listOf(
-                                "all" to "all",
-                                "reading" to "reading",
-                                "unread" to "unread",
-                                "completed" to "done"
-                            ).forEach { (key, label) ->
-                                KizunaChip(label, selected = filter == key) { filter = key }
-                            }
-                        }
-                        if (state.categories.isNotEmpty()) {
-                            Spacer(Modifier.height(6.dp))
-                            Row(
-                                Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                KizunaChip("all categories", selected = categoryFilter == null) {
-                                    categoryFilter = null
-                                }
-                                state.categories.forEach { category ->
-                                    KizunaChip(category.name, selected = categoryFilter == category.id) {
-                                        categoryFilter = if (categoryFilter == category.id) null else category.id
-                                    }
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(4.dp))
                     }
                 }
 
@@ -461,6 +484,25 @@ fun LibraryScreen(
                 }
             }
         }
+    }
+
+    if (showFilterSheet) {
+        ShelfFilterDialog(
+            statusFilter = filter,
+            categoryFilter = categoryFilter,
+            categories = state.categories,
+            sort = settings.librarySort,
+            ascending = settings.librarySortAscending,
+            onStatusChange = { filter = it },
+            onCategoryChange = { categoryFilter = it },
+            onSortChange = onChangeSort,
+            onReset = {
+                filter = "all"
+                categoryFilter = null
+                onChangeSort("lastRead", false)
+            },
+            onDismiss = { showFilterSheet = false }
+        )
     }
 
     if (confirmAction != null && activeSelected.isNotEmpty()) {
@@ -702,6 +744,101 @@ private fun ContinueCard(
                 size = 44.dp,
                 onClick = onResume
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ShelfFilterDialog(
+    statusFilter: String,
+    categoryFilter: String?,
+    categories: List<Category>,
+    sort: String,
+    ascending: Boolean,
+    onStatusChange: (String) -> Unit,
+    onCategoryChange: (String?) -> Unit,
+    onSortChange: (String, Boolean) -> Unit,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalKizunaPalette.current
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            WindowCard(
+                title = "shelf.filter",
+                badge = "sort & filter",
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+            ) {
+                Text("status", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "all" to "all",
+                        "reading" to "reading",
+                        "unread" to "unread",
+                        "completed" to "done"
+                    ).forEach { (key, label) ->
+                        KizunaChip(label, selected = statusFilter == key) { onStatusChange(key) }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Text("sort by", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "lastRead" to "last read",
+                        "title" to "title",
+                        "added" to "added",
+                        "unread" to "unread"
+                    ).forEach { (key, label) ->
+                        KizunaChip(label, selected = sort == key) { onSortChange(key, ascending) }
+                    }
+                    KizunaChip(
+                        text = if (ascending) "asc ↑" else "desc ↓",
+                        selected = ascending
+                    ) { onSortChange(sort, !ascending) }
+                }
+                if (categories.isNotEmpty()) {
+                    Spacer(Modifier.height(14.dp))
+                    Text("category", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                    Spacer(Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        KizunaChip("all categories", selected = categoryFilter == null) {
+                            onCategoryChange(null)
+                        }
+                        categories.forEach { cat ->
+                            KizunaChip(cat.name, selected = categoryFilter == cat.id) {
+                                onCategoryChange(if (categoryFilter == cat.id) null else cat.id)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PixelButton("reset", accent = Mist, modifier = Modifier.weight(1f), onClick = onReset)
+                    PixelButton("done", modifier = Modifier.weight(1f), onClick = onDismiss)
+                }
+            }
         }
     }
 }
