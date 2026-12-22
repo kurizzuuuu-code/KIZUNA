@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -19,6 +20,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -76,15 +78,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.ColorPainter
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -92,6 +102,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -107,10 +118,16 @@ import com.kurizu.kizuna.data.Settings
 import com.kurizu.kizuna.ui.components.IconButtonPixel
 import com.kurizu.kizuna.ui.components.KizunaChip
 import com.kurizu.kizuna.ui.components.KizunaLoadingMascot
+import com.kurizu.kizuna.ui.components.NovelPage
+import com.kurizu.kizuna.ui.components.NovelPageSlice
 import com.kurizu.kizuna.ui.components.PixelButton
 import com.kurizu.kizuna.ui.components.PixelTextField
+import com.kurizu.kizuna.ui.components.RealPageCurlContainer
 import com.kurizu.kizuna.ui.components.WindowCard
+import com.kurizu.kizuna.ui.components.findPageForBlock
 import com.kurizu.kizuna.ui.components.imageModel
+import com.kurizu.kizuna.ui.components.paginateNovelChapter
+import com.kurizu.kizuna.ui.components.rememberRealPageCurlController
 import com.kurizu.kizuna.ui.theme.ChangoFamily
 import com.kurizu.kizuna.ui.theme.Ink
 import com.kurizu.kizuna.ui.theme.Lilac
@@ -378,14 +395,32 @@ fun NovelReaderScreen(
     }
 
     key(chapter.id) {
-        val firstBlocksCount = loadedChapters.firstOrNull()?.blocks?.size ?: 0
+        val isHorizontal = settings.novelReadingMode == "horizontal"
+        val firstBlocks = loadedChapters.firstOrNull()?.blocks.orEmpty()
+        val firstBlocksCount = firstBlocks.size
         val startIdx = if (chapter.lastPage > 0) {
             (chapter.lastPage + 1).coerceIn(0, firstBlocksCount)
         } else 0
         val listState = rememberLazyListState(initialFirstVisibleItemIndex = startIdx)
 
-        // Track which chapter + paragraph is currently at top of viewport
-        val activePosition by remember(feedItems) {
+        // Horizontal paged state
+        val curlController = rememberRealPageCurlController()
+        val focusRequester = remember { FocusRequester() }
+        var pagedPages by remember(chapter.id) { mutableStateOf<List<NovelPage>>(emptyList()) }
+        var pagedIndex by remember(chapter.id) { mutableIntStateOf(0) }
+        var pagedInitialized by remember(chapter.id) { mutableStateOf(false) }
+        var anchorBlockForRepagination by remember(chapter.id) {
+            mutableIntStateOf(chapter.lastPage.coerceIn(0, (firstBlocksCount - 1).coerceAtLeast(0)))
+        }
+
+        LaunchedEffect(isHorizontal) {
+            if (isHorizontal) {
+                runCatching { focusRequester.requestFocus() }
+            }
+        }
+
+        // Track which chapter + paragraph is currently at top of viewport (vertical mode)
+        val verticalPosition by remember(feedItems) {
             derivedStateOf {
                 val idx = listState.firstVisibleItemIndex.coerceIn(0, (feedItems.size - 1).coerceAtLeast(0))
                 when (val item = feedItems.getOrNull(idx)) {
@@ -397,9 +432,33 @@ fun NovelReaderScreen(
                 }
             }
         }
-        val activeChapter = activePosition.first
-        val currentParagraph = activePosition.second
-        val activeTotalBlocks = activePosition.third
+
+        val safePagedIndex = pagedIndex.coerceIn(0, (pagedPages.lastIndex).coerceAtLeast(0))
+        val currentPagedPage = pagedPages.getOrNull(safePagedIndex)
+        val activeChapter = if (isHorizontal) chapter else verticalPosition.first
+        val currentParagraph = if (isHorizontal) {
+            currentPagedPage?.firstBlockIndex ?: anchorBlockForRepagination
+        } else {
+            verticalPosition.second
+        }
+        val activeTotalBlocks = if (isHorizontal) firstBlocksCount else verticalPosition.third
+
+        // Keep anchor block synced so toggling vertical <-> horizontal or changing font size preserves place
+        LaunchedEffect(isHorizontal, verticalPosition.second, safePagedIndex, pagedPages) {
+            if (isHorizontal) {
+                currentPagedPage?.let { anchorBlockForRepagination = it.firstBlockIndex }
+            } else {
+                anchorBlockForRepagination = verticalPosition.second
+            }
+        }
+
+        // When switching from horizontal back to vertical, scroll vertical list to current block
+        LaunchedEffect(isHorizontal) {
+            if (!isHorizontal && pagedInitialized) {
+                val targetFeed = (1 + anchorBlockForRepagination).coerceIn(0, (feedItems.lastIndex).coerceAtLeast(0))
+                listState.scrollToItem(targetFeed)
+            }
+        }
 
         val activeChapterStartFeedIdx = remember(feedItems, activeChapter.id) {
             feedItems.indexOfFirst { it.chapterId == activeChapter.id }.coerceAtLeast(0)
@@ -409,21 +468,28 @@ fun NovelReaderScreen(
         val prevChapter = if (activeGlobalIdx > 0) readingChapters.getOrNull(activeGlobalIdx - 1) else null
         val nextChapter = if (activeGlobalIdx >= 0) readingChapters.getOrNull(activeGlobalIdx + 1) else null
 
-        val reachedBottomOfFeed by remember(feedItems.size) {
+        val reachedBottomOfFeed by remember(feedItems.size, isHorizontal, safePagedIndex, pagedPages.size) {
             derivedStateOf {
-                val info = listState.layoutInfo
-                feedItems.isNotEmpty() &&
-                    info.totalItemsCount > 0 &&
-                    info.visibleItemsInfo.isNotEmpty() &&
-                    !listState.canScrollForward
+                if (isHorizontal) {
+                    pagedPages.isNotEmpty() && safePagedIndex >= pagedPages.lastIndex
+                } else {
+                    val info = listState.layoutInfo
+                    feedItems.isNotEmpty() &&
+                        info.totalItemsCount > 0 &&
+                        info.visibleItemsInfo.isNotEmpty() &&
+                        !listState.canScrollForward
+                }
             }
         }
 
-        // Auto-preload next chapter smoothly when user is within 8 items of the end
-        val nearEnd by remember(feedItems.size) {
+        // Auto-preload next chapter smoothly when user is within 8 items of the end (vertical mode)
+        val nearEnd by remember(feedItems.size, isHorizontal) {
             derivedStateOf {
-                val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                feedItems.isNotEmpty() && lastVis >= feedItems.lastIndex - 8
+                if (isHorizontal) false
+                else {
+                    val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                    feedItems.isNotEmpty() && lastVis >= feedItems.lastIndex - 8
+                }
             }
         }
         LaunchedEffect(nearEnd, upcomingChapter?.id, loadingNext, nextError) {
@@ -481,16 +547,232 @@ fun NovelReaderScreen(
             }
         }
 
-        val pct = if (activeTotalBlocks <= 0) 100 else ((currentParagraph + 1) * 100 / activeTotalBlocks).coerceIn(0, 100)
+        val pct = if (isHorizontal && pagedPages.isNotEmpty()) {
+            ((safePagedIndex + 1) * 100 / pagedPages.size).coerceIn(0, 100)
+        } else if (activeTotalBlocks <= 0) {
+            100
+        } else {
+            ((currentParagraph + 1) * 100 / activeTotalBlocks).coerceIn(0, 100)
+        }
 
         Box(
             Modifier
                 .fillMaxSize()
                 .background(bgColor)
-                .pointerInput(Unit) {
-                    detectTapGestures { chrome = !chrome }
-                }
+                .then(
+                    if (isHorizontal) {
+                        Modifier
+                            .focusRequester(focusRequester)
+                            .focusable()
+                            .onKeyEvent { event ->
+                                if (!settings.readerVolumeKeys || event.type != KeyEventType.KeyDown) {
+                                    false
+                                } else {
+                                    when (event.key) {
+                                        Key.VolumeUp -> {
+                                            curlController.turnPrev()
+                                            true
+                                        }
+                                        Key.VolumeDown -> {
+                                            curlController.turnNext()
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                }
+                            }
+                    } else {
+                        Modifier.pointerInput(Unit) {
+                            detectTapGestures { chrome = !chrome }
+                        }
+                    }
+                )
         ) {
+            if (isHorizontal) {
+                val textMeasurer = rememberTextMeasurer()
+                val density = LocalDensity.current
+
+                BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val contentWidthPx = with(density) { (maxWidth - (marginH * 2).dp).roundToPx().coerceAtLeast(100) }
+                    val topPadDp = 36.dp
+                    val bottomPadDp = if (settings.novelShowMiniBar) 48.dp else 28.dp
+                    val contentHeightPx = with(density) { (maxHeight - topPadDp - bottomPadDp).roundToPx().coerceAtLeast(120) }
+
+                    val computedPages = remember(
+                        chapter.id,
+                        firstBlocks,
+                        contentWidthPx,
+                        contentHeightPx,
+                        fontFamily,
+                        fontSizeSp,
+                        lineHeightSp,
+                        paraGap,
+                        textAlign
+                    ) {
+                        paginateNovelChapter(
+                            mangaTitle = manga.title,
+                            chapter = chapter,
+                            blocks = firstBlocks,
+                            textMeasurer = textMeasurer,
+                            density = density,
+                            contentWidthPx = contentWidthPx,
+                            contentHeightPx = contentHeightPx,
+                            fontFamily = fontFamily,
+                            fontSizeSp = fontSizeSp,
+                            lineHeightSp = lineHeightSp,
+                            paraGapDp = paraGap,
+                            textAlign = textAlign
+                        )
+                    }
+
+                    LaunchedEffect(computedPages) {
+                        pagedPages = computedPages
+                        val target = findPageForBlock(computedPages, anchorBlockForRepagination)
+                        pagedIndex = target.coerceIn(0, (computedPages.lastIndex).coerceAtLeast(0))
+                        pagedInitialized = true
+                    }
+
+                    val activePages = if (computedPages.isNotEmpty()) computedPages else pagedPages
+                    val displayIndex = pagedIndex.coerceIn(0, (activePages.lastIndex).coerceAtLeast(0))
+
+                    RealPageCurlContainer(
+                        pageIndex = displayIndex,
+                        pageCount = activePages.size,
+                        hasPrevChapter = prevChapter != null,
+                        hasNextChapter = nextChapter != null,
+                        effect = settings.novelPageTurnEffect,
+                        paperBgColor = bgColor,
+                        tapZonesEnabled = settings.readerTapZones,
+                        reduceMotion = settings.reduceMotion,
+                        controller = curlController,
+                        onPageChange = { newIdx ->
+                            pagedIndex = newIdx.coerceIn(0, (activePages.lastIndex).coerceAtLeast(0))
+                        },
+                        onPrevChapter = {
+                            prevChapter?.let { onOpenReader(manga.id, it.id) }
+                        },
+                        onNextChapter = {
+                            nextChapter?.let { next ->
+                                vm.saveProgress(
+                                    manga.id,
+                                    chapter.id,
+                                    (firstBlocksCount - 1).coerceAtLeast(0),
+                                    firstBlocksCount.coerceAtLeast(1),
+                                    markRead = true
+                                )
+                                onOpenReader(manga.id, next.id)
+                            }
+                        },
+                        onToggleChrome = { chrome = !chrome },
+                        modifier = Modifier.fillMaxSize()
+                    ) { idx ->
+                        val page = activePages.getOrNull(idx)
+                        Column(
+                            Modifier
+                                .fillMaxSize()
+                                .background(bgColor)
+                                .padding(
+                                    start = marginH.dp,
+                                    end = marginH.dp,
+                                    top = topPadDp,
+                                    bottom = bottomPadDp
+                                ),
+                            verticalArrangement = Arrangement.spacedBy(paraGap.dp)
+                        ) {
+                            page?.slices?.forEach { slice ->
+                                when (slice) {
+                                    is NovelPageSlice.ChapterHeader -> {
+                                        Column(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .padding(bottom = 12.dp)
+                                        ) {
+                                            Text(
+                                                slice.mangaTitle,
+                                                fontFamily = SilkscreenFamily,
+                                                fontSize = 8.sp,
+                                                color = mutedColor,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(Modifier.height(6.dp))
+                                            Text(
+                                                slice.chapterTitle,
+                                                fontFamily = fontFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = (fontSizeSp + 5).sp,
+                                                lineHeight = ((fontSizeSp + 5) * 1.3f).sp,
+                                                color = textColor
+                                            )
+                                        }
+                                    }
+
+                                    is NovelPageSlice.EmptySlice -> {
+                                        Text(
+                                            "This chapter doesn't contain any readable text yet.",
+                                            fontFamily = QuicksandFamily,
+                                            fontSize = 14.sp,
+                                            color = mutedColor
+                                        )
+                                    }
+
+                                    is NovelPageSlice.ImageSlice -> {
+                                        NovelInlineIllustration(
+                                            src = slice.src,
+                                            mutedColor = mutedColor,
+                                            onClick = { lightboxImage = slice.src }
+                                        )
+                                    }
+
+                                    is NovelPageSlice.TextSlice -> {
+                                        val q = searchQuery.trim()
+                                        val isMatch = q.length >= 2 && slice.text.contains(q, ignoreCase = true)
+                                        val isBookmarkedPara = bookmarks.any {
+                                            it.mangaId == manga.id &&
+                                                it.chapterId == slice.chapterId &&
+                                                it.page == slice.blockIndex
+                                        }
+                                        Text(
+                                            text = slice.text,
+                                            fontFamily = fontFamily,
+                                            fontSize = fontSizeSp.sp,
+                                            lineHeight = lineHeightSp.sp,
+                                            textAlign = textAlign,
+                                            color = textColor,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .then(
+                                                    when {
+                                                        isMatch -> Modifier
+                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .background(LocalAccent.current.copy(alpha = 0.26f))
+                                                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                                                        isBookmarkedPara -> Modifier
+                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .background(PinkHot.copy(alpha = 0.14f))
+                                                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                                                        else -> Modifier
+                                                    }
+                                                )
+                                                .pointerInput(slice.chapterId, slice.blockIndex, slice.fullParagraph) {
+                                                    detectTapGestures(
+                                                        onLongPress = {
+                                                            selectedParagraph = Triple(
+                                                                slice.chapterId,
+                                                                slice.blockIndex,
+                                                                slice.fullParagraph
+                                                            )
+                                                        }
+                                                    )
+                                                }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
@@ -645,6 +927,7 @@ fun NovelReaderScreen(
                     }
                 }
             }
+            } // end if (isHorizontal) / else
 
             // Moon+ Reader subtle mini status bar with live clock & battery %
             if (!chrome && settings.novelShowMiniBar) {
@@ -685,6 +968,9 @@ fun NovelReaderScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         val sysInfo = buildString {
+                            if (isHorizontal && pagedPages.isNotEmpty()) {
+                                append("p ${safePagedIndex + 1}/${pagedPages.size} · ")
+                            }
                             append("ch ${activeGlobalIdx + 1}/${readingChapters.size} · $pct%")
                             if (clockText.isNotBlank()) append(" · $clockText")
                             if (batteryPct >= 0) {
@@ -834,7 +1120,17 @@ fun NovelReaderScreen(
                                 ) {
                                     val target = searchMatches[searchMatchIdx % searchMatches.size]
                                     searchMatchIdx++
-                                    scope.launch { listState.animateScrollToItem(target) }
+                                    if (isHorizontal) {
+                                        val matchedItem = feedItems.getOrNull(target)
+                                        val targetBlock = when (matchedItem) {
+                                            is NovelFeedItem.TextBlock -> matchedItem.blockIndex
+                                            is NovelFeedItem.ImageBlock -> matchedItem.blockIndex
+                                            else -> 0
+                                        }
+                                        pagedIndex = findPageForBlock(pagedPages, targetBlock)
+                                    } else {
+                                        scope.launch { listState.animateScrollToItem(target) }
+                                    }
                                 }
                             }
                             IconButtonPixel(
@@ -869,7 +1165,21 @@ fun NovelReaderScreen(
                         .navigationBarsPadding()
                         .padding(horizontal = 14.dp, vertical = 10.dp)
                 ) {
-                    if (activeTotalBlocks > 1) {
+                    if (isHorizontal && pagedPages.size > 1) {
+                        Slider(
+                            value = safePagedIndex.toFloat(),
+                            onValueChange = { v ->
+                                pagedIndex = v.toInt().coerceIn(0, pagedPages.lastIndex)
+                            },
+                            valueRange = 0f..(pagedPages.lastIndex).toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = PinkHot,
+                                activeTrackColor = LocalAccent.current,
+                                inactiveTrackColor = Lilac.copy(alpha = 0.3f)
+                            ),
+                            modifier = Modifier.height(26.dp)
+                        )
+                    } else if (!isHorizontal && activeTotalBlocks > 1) {
                         Slider(
                             value = currentParagraph.toFloat(),
                             onValueChange = { v ->
@@ -898,7 +1208,11 @@ fun NovelReaderScreen(
                             onClick = { prevChapter?.let { onOpenReader(manga.id, it.id) } }
                         )
                         Text(
-                            "ch ${activeGlobalIdx + 1}/${readingChapters.size} · $pct% · ${fontSizeSp}sp",
+                            if (isHorizontal && pagedPages.isNotEmpty()) {
+                                "p ${safePagedIndex + 1}/${pagedPages.size} · ch ${activeGlobalIdx + 1}/${readingChapters.size} · $pct%"
+                            } else {
+                                "ch ${activeGlobalIdx + 1}/${readingChapters.size} · $pct% · ${fontSizeSp}sp"
+                            },
                             fontFamily = SilkscreenFamily,
                             fontSize = 8.sp,
                             color = Lilac,
@@ -1080,6 +1394,38 @@ fun NovelReaderScreen(
                             }
                             KizunaChip("justify", selected = settings.novelTextAlign == "justify") {
                                 vm.updateSettings { it.copy(novelTextAlign = "justify") }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Text("reading mode", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(
+                                "vertical" to "vertical scroll",
+                                "horizontal" to "horizontal book"
+                            ).forEach { (id, label) ->
+                                KizunaChip(label, selected = settings.novelReadingMode == id) {
+                                    vm.updateSettings { it.copy(novelReadingMode = id) }
+                                }
+                            }
+                        }
+                        if (settings.novelReadingMode == "horizontal") {
+                            Spacer(Modifier.height(10.dp))
+                            Text("page turning effect", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(
+                                    "curl" to "apple 3d curl",
+                                    "slide" to "slide",
+                                    "none" to "none"
+                                ).forEach { (id, label) ->
+                                    KizunaChip(label, selected = settings.novelPageTurnEffect == id) {
+                                        vm.updateSettings { it.copy(novelPageTurnEffect = id) }
+                                    }
+                                }
                             }
                         }
                         Spacer(Modifier.height(10.dp))

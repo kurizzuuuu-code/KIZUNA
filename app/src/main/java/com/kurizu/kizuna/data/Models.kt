@@ -146,6 +146,8 @@ data class Settings(
     val novelParagraphSpacing: Int = 16,
     val novelTextAlign: String = "left",
     val novelShowMiniBar: Boolean = true,
+    val novelReadingMode: String = "vertical",       // "vertical" | "horizontal"
+    val novelPageTurnEffect: String = "curl",        // "curl" (Apple 3D Real Page Turn) | "slide" | "none"
 
     // -------------------------------------------------------------- downloads
     val downloadOnlyOnWifi: Boolean = false,
