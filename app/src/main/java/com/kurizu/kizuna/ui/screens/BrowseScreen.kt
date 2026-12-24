@@ -1878,7 +1878,13 @@ private fun RemoteDetailDialog(
                                 fontFamily = ChangoFamily,
                                 fontSize = 23.sp,
                                 lineHeight = 25.sp,
-                                color = palette.cardText
+                                color = palette.cardText,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        onDismiss()
+                                        vm.searchAcrossSources(item.title, isTagSearch = false)
+                                    }
                             )
                             if (displayAuthor.isNotBlank()) {
                                 Spacer(Modifier.height(3.dp))
@@ -1887,7 +1893,13 @@ private fun RemoteDetailDialog(
                                     fontFamily = QuicksandFamily,
                                     fontWeight = FontWeight.Medium,
                                     fontSize = 12.sp,
-                                    color = palette.cardTextSoft
+                                    color = palette.cardTextSoft,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            onDismiss()
+                                            vm.searchAcrossSources(displayAuthor, isTagSearch = false)
+                                        }
                                 )
                             }
                             Spacer(Modifier.height(6.dp))

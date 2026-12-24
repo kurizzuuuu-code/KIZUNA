@@ -1752,7 +1752,11 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun searchTagAcrossSources(tag: String) {
-        val clean = tag.trim()
+        searchAcrossSources(tag, isTagSearch = true)
+    }
+
+    fun searchAcrossSources(query: String, isTagSearch: Boolean = false) {
+        val clean = query.trim()
         if (clean.isBlank()) return
         val pinned = state.value.settings.pinnedSourceIds
         val allOnline = buildList {
@@ -1773,7 +1777,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         _browseTab.value = "sources"
         _activeSourceId.value = null
         _selectedExtensionSourceId.value = null
-        globalSearch(clean, targets, usingPinned = pinnedOnline.isNotEmpty(), isTagSearch = true)
+        globalSearch(clean, targets, usingPinned = pinnedOnline.isNotEmpty(), isTagSearch = isTagSearch)
     }
 
     fun globalSearch(

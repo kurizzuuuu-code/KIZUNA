@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronLeft
@@ -128,6 +129,7 @@ fun DetailScreen(
     onOpenReader: (String, String) -> Unit,
     onOpenWriter: (String, String) -> Unit = { _, _ -> },
     onSearchTag: (String) -> Unit = {},
+    onSearchQuery: (String) -> Unit = {},
     onOpenWebView: (String, String) -> Unit = { _, _ -> },
     vm: KizunaViewModel
 ) {
@@ -196,19 +198,35 @@ fun DetailScreen(
             .statusBarsPadding()
     ) {
         Box(Modifier.padding(horizontal = 16.dp)) {
-            ScreenHeader(
-                title = "manga.info",
-                subtitle = sourceLabel(manga.source),
-                onBack = onBack,
-                actions = {
-                    IconButtonPixel(
-                        icon = Icons.Default.MoreVert,
-                        contentDescription = "More actions",
-                        accent = Mist,
-                        onClick = { menuOpen = true }
-                    )
-                }
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButtonPixel(
+                    icon = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    accent = Mist,
+                    onClick = onBack
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    sourceLabel(manga.source),
+                    fontFamily = SilkscreenFamily,
+                    fontSize = 9.sp,
+                    color = Lilac,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButtonPixel(
+                    icon = Icons.Default.MoreVert,
+                    contentDescription = "More actions",
+                    accent = Mist,
+                    onClick = { menuOpen = true }
+                )
+            }
             Box(
                 Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.TopEnd
@@ -340,7 +358,7 @@ fun DetailScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
 
-        item { HeroCard(manga, state.categories, onSearchTag = onSearchTag) }
+        item { HeroCard(manga, state.categories, onSearchTag = onSearchTag, onSearchQuery = onSearchQuery) }
 
         item {
             Row(
@@ -919,7 +937,8 @@ private fun DetailMenuText(text: String) {
 private fun HeroCard(
     manga: Manga,
     categories: List<com.kurizu.kizuna.data.Category>,
-    onSearchTag: (String) -> Unit = {}
+    onSearchTag: (String) -> Unit = {},
+    onSearchQuery: (String) -> Unit = {}
 ) {
     val palette = LocalKizunaPalette.current
     val categoryNames = manga.categoryIds.mapNotNull { id ->
@@ -947,7 +966,10 @@ private fun HeroCard(
                     fontFamily = ChangoFamily,
                     fontSize = 24.sp,
                     lineHeight = 26.sp,
-                    color = palette.cardText
+                    color = palette.cardText,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onSearchQuery(manga.title) }
                 )
                 if (manga.author.isNotBlank()) {
                     Spacer(Modifier.height(3.dp))
@@ -958,7 +980,10 @@ private fun HeroCard(
                         fontSize = 12.sp,
                         color = palette.cardTextSoft,
                         maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onSearchQuery(manga.author) }
                     )
                 }
                 Spacer(Modifier.height(6.dp))

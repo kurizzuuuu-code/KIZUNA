@@ -279,6 +279,10 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                     vm.searchTagAcrossSources(tag)
                                     goTab("browse")
                                 },
+                                onSearchQuery = { query ->
+                                    vm.searchAcrossSources(query, isTagSearch = false)
+                                    goTab("browse")
+                                },
                                 onOpenWebView = ::openWebView,
                                 vm = vm
                             )
