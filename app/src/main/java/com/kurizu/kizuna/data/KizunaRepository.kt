@@ -504,6 +504,21 @@ class KizunaRepository(private val context: Context) {
         })
     }
 
+    suspend fun setMangasCategories(
+        mangaIds: Set<String>,
+        addCategoryIds: Set<String>,
+        removeCategoryIds: Set<String>
+    ) = update { current ->
+        if (mangaIds.isEmpty()) current else current.copy(
+            library = current.library.map { manga ->
+                if (manga.id !in mangaIds) manga else {
+                    val updated = (manga.categoryIds.filterNot { it in removeCategoryIds } + addCategoryIds).distinct()
+                    manga.copy(categoryIds = updated)
+                }
+            }
+        )
+    }
+
     // -------------------------------------------------------- backup & restore
 
     fun exportJson(): String = gson.toJson(_state.value)
@@ -577,6 +592,19 @@ class KizunaRepository(private val context: Context) {
                 chapters = manga.chapters.map { it.copy(read = true) }
             )
         })
+    }
+
+    suspend fun markMangasReadState(mangaIds: Set<String>, read: Boolean) = update { current ->
+        if (mangaIds.isEmpty()) current else current.copy(
+            library = current.library.map { manga ->
+                if (manga.id !in mangaIds) manga else manga.copy(
+                    status = if (read && manga.chapters.isNotEmpty()) "completed" else if (!read) "plan" else manga.status,
+                    chapters = manga.chapters.map { ch ->
+                        if (read) ch.copy(read = true) else ch.copy(read = false, lastPage = 0)
+                    }
+                )
+            }
+        )
     }
 
     suspend fun saveProgress(

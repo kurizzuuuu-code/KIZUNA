@@ -1,5 +1,6 @@
 package com.kurizu.kizuna.ui.screens
 
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -46,8 +48,12 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,6 +68,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -69,11 +76,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -81,6 +91,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.kurizu.kizuna.KizunaViewModel
 import com.kurizu.kizuna.data.Chapter
+import com.kurizu.kizuna.data.CoWriterAction
+import com.kurizu.kizuna.data.GeminiCoWriter
 import com.kurizu.kizuna.data.Manga
 import com.kurizu.kizuna.data.PersistedState
 import com.kurizu.kizuna.data.StoryNote
@@ -89,6 +101,7 @@ import com.kurizu.kizuna.ui.theme.LocalAccent
 import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
 import com.kurizu.kizuna.ui.theme.QuicksandFamily
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private data class WriterCanvasColors(
     val bg: Color,
@@ -140,6 +153,7 @@ fun NovelWriterScreen(
     var showBookInfo by remember { mutableStateOf(false) }
     var showTypography by remember { mutableStateOf(false) }
     var showNotesSheet by remember { mutableStateOf(false) }
+    var showAiSheet by remember { mutableStateOf(false) }
     var editingNote by remember { mutableStateOf<StoryNote?>(null) }
     var creatingNote by remember { mutableStateOf(false) }
     var chapterToDelete by remember { mutableStateOf<Chapter?>(null) }
@@ -547,6 +561,22 @@ fun NovelWriterScreen(
                         Modifier
                             .size(34.dp)
                             .clip(RoundedCornerShape(10.dp))
+                            .background(canvas.accent.copy(alpha = 0.14f))
+                            .border(1.dp, canvas.accent.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                            .clickable { showAiSheet = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.AutoAwesome,
+                            contentDescription = "Gemini AI Co-Writer",
+                            tint = canvas.accent,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
                             .background(canvas.bg)
                             .border(1.dp, canvas.divider, RoundedCornerShape(10.dp))
                             .clickable { inlineImagePicker.launch("image/*") },
@@ -582,6 +612,54 @@ fun NovelWriterScreen(
     }
 
     // Chapters manager dialog
+    if (showAiSheet) {
+        val sel = bodyField.selection
+        val selectedSnippet = if (sel.length > 0) {
+            bodyField.text.substring(
+                sel.min.coerceIn(0, bodyField.text.length),
+                sel.max.coerceIn(0, bodyField.text.length)
+            )
+        } else ""
+        GeminiCoWriterDialog(
+            manga = manga,
+            chapterTitle = titleText,
+            chapterText = bodyField.text,
+            selectedText = selectedSnippet,
+            apiKey = settings.geminiApiKey,
+            selectedModel = settings.geminiModel,
+            canvas = canvas,
+            vm = vm,
+            onDismiss = { showAiSheet = false },
+            onInsertAtCursor = { generated ->
+                val text = bodyField.text
+                val s = bodyField.selection
+                val start = s.min.coerceIn(0, text.length)
+                val end = s.max.coerceIn(0, text.length)
+                val needsLeadingBreak = start > 0 && !text.substring(0, start).endsWith("\n\n") && s.length == 0
+                val prefix = if (needsLeadingBreak) {
+                    if (text.substring(0, start).endsWith("\n")) "\n" else "\n\n"
+                } else ""
+                val piece = prefix + generated.trim()
+                val updated = text.substring(0, start) + piece + text.substring(end)
+                val newCursor = (start + piece.length).coerceIn(0, updated.length)
+                bodyField = TextFieldValue(updated, selection = TextRange(newCursor))
+                dirty = true
+                showAiSheet = false
+            },
+            onAppendToChapter = { generated ->
+                val trimmed = bodyField.text.trimEnd()
+                val updated = if (trimmed.isEmpty()) generated.trim() else "$trimmed\n\n${generated.trim()}"
+                bodyField = TextFieldValue(updated, selection = TextRange(updated.length))
+                dirty = true
+                showAiSheet = false
+            },
+            onSaveAsNote = { noteTitle, noteBody ->
+                vm.saveStoryNote(manga.id, null, noteTitle, "Plot", noteBody)
+                showAiSheet = false
+            }
+        )
+    }
+
     if (showChaptersSheet) {
         Dialog(
             onDismissRequest = { showChaptersSheet = false },
@@ -1499,5 +1577,588 @@ private fun CleanPillButton(
             fontSize = 13.sp,
             color = fg
         )
+    }
+}
+
+@Composable
+private fun GeminiCoWriterDialog(
+    manga: Manga,
+    chapterTitle: String,
+    chapterText: String,
+    selectedText: String,
+    apiKey: String,
+    selectedModel: String,
+    canvas: WriterCanvasColors,
+    vm: KizunaViewModel,
+    onDismiss: () -> Unit,
+    onInsertAtCursor: (String) -> Unit,
+    onAppendToChapter: (String) -> Unit,
+    onSaveAsNote: (String, String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var editingKey by remember(apiKey) { mutableStateOf(apiKey.isBlank()) }
+    var keyDraft by remember(apiKey) { mutableStateOf(apiKey) }
+    var revealKey by remember { mutableStateOf(false) }
+    var testingKey by remember { mutableStateOf(false) }
+    var keyStatusError by remember { mutableStateOf<String?>(null) }
+
+    var action by remember { mutableStateOf(CoWriterAction.CONTINUE) }
+    var stylePreset by remember { mutableStateOf("match") }
+    var includeNotes by remember { mutableStateOf(manga.notes.isNotEmpty()) }
+    var customPrompt by remember { mutableStateOf("") }
+    var generating by remember { mutableStateOf(false) }
+    var resultText by remember { mutableStateOf("") }
+    var errorText by remember { mutableStateOf<String?>(null) }
+    var liveModels by remember(apiKey) { mutableStateOf(GeminiCoWriter.availableModels) }
+
+    LaunchedEffect(apiKey) {
+        if (apiKey.isNotBlank()) {
+            vm.fetchGeminiModels(apiKey).onSuccess { list ->
+                if (list.isNotEmpty()) {
+                    liveModels = list
+                    if (list.none { it.first == selectedModel }) {
+                        vm.updateSettings { it.copy(geminiModel = list.first().first) }
+                    }
+                }
+            }
+        }
+    }
+
+    fun triggerGenerate() {
+        if (generating) return
+        generating = true
+        errorText = null
+        scope.launch {
+            vm.runGeminiCoWriter(
+                action = action,
+                stylePreset = stylePreset,
+                novelTitle = manga.title,
+                novelSynopsis = manga.description,
+                chapterTitle = chapterTitle,
+                chapterText = chapterText,
+                selectedText = selectedText,
+                storyNotes = manga.notes,
+                includeNotes = includeNotes,
+                customInstruction = customPrompt
+            ).onSuccess { text ->
+                resultText = text
+            }.onFailure { err ->
+                errorText = vm.friendlyError(err)
+            }
+            generating = false
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = canvas.bg,
+                shadowElevation = 10.dp,
+                modifier = Modifier
+                    .widthIn(max = 480.dp)
+                    .fillMaxWidth()
+                    .border(1.dp, canvas.divider, RoundedCornerShape(22.dp))
+            ) {
+                Column(
+                    Modifier
+                        .heightIn(max = 640.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(18.dp)
+                ) {
+                    // Header
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(canvas.accent.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                tint = canvas.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Gemini AI Co-Writer",
+                                fontFamily = QuicksandFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 17.sp,
+                                color = canvas.text
+                            )
+                            Text(
+                                if (apiKey.isBlank()) "Free Tier · Google Account"
+                                else "Connected · ${liveModels.firstOrNull { it.first == selectedModel }?.second ?: selectedModel}",
+                                fontFamily = QuicksandFamily,
+                                fontSize = 11.sp,
+                                color = canvas.muted
+                            )
+                        }
+                        if (apiKey.isNotBlank()) {
+                            IconButton(onClick = {
+                                editingKey = !editingKey
+                                keyStatusError = null
+                            }) {
+                                Icon(
+                                    Icons.Default.Key,
+                                    contentDescription = "Manage Gemini API key",
+                                    tint = if (editingKey) canvas.accent else canvas.muted,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, "Close", tint = canvas.muted)
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(color = canvas.divider, thickness = 1.dp)
+                    Spacer(Modifier.height(14.dp))
+
+                    if (editingKey || apiKey.isBlank()) {
+                        // 2-step Google AI Studio Free Tier Setup
+                        Text(
+                            "Connect your free Google Gemini key",
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = canvas.text
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Google AI Studio gives a free daily Gemini tier using your Google account (no credit card required). Your key stays saved privately on this device.",
+                            fontFamily = QuicksandFamily,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            color = canvas.muted
+                        )
+                        Spacer(Modifier.height(12.dp))
+
+                        // Step 1: Open Google AI Studio
+                        CleanPillButton(
+                            label = "1. Sign in with Google → Get Free Key",
+                            icon = Icons.Default.OpenInNew,
+                            bg = canvas.accent.copy(alpha = 0.14f),
+                            fg = canvas.accent,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, canvas.accent.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                        ) {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(GeminiCoWriter.AI_STUDIO_KEY_URL))
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            "2. Paste your API key below",
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            color = canvas.text
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(canvas.surface)
+                                .border(1.dp, canvas.divider, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(Modifier.weight(1f)) {
+                                if (keyDraft.isEmpty()) {
+                                    Text(
+                                        "AIzaSy...",
+                                        fontFamily = QuicksandFamily,
+                                        fontSize = 13.sp,
+                                        color = canvas.muted.copy(alpha = 0.6f)
+                                    )
+                                }
+                                BasicTextField(
+                                    value = keyDraft,
+                                    onValueChange = {
+                                        keyDraft = it.trim()
+                                        keyStatusError = null
+                                    },
+                                    singleLine = true,
+                                    visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                    cursorBrush = SolidColor(canvas.accent),
+                                    textStyle = TextStyle(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 13.sp,
+                                        color = canvas.text
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            Text(
+                                if (revealKey) "Hide" else "Show",
+                                fontFamily = QuicksandFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.sp,
+                                color = canvas.accent,
+                                modifier = Modifier
+                                    .clickable { revealKey = !revealKey }
+                                    .padding(start = 8.dp)
+                            )
+                        }
+
+                        if (keyStatusError != null) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                keyStatusError.orEmpty(),
+                                fontFamily = QuicksandFamily,
+                                fontSize = 12.sp,
+                                color = Color(0xFFE05263)
+                            )
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (apiKey.isNotBlank()) {
+                                CleanPillButton(
+                                    label = "Disconnect",
+                                    bg = canvas.surface,
+                                    fg = Color(0xFFE05263),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    vm.updateSettings { it.copy(geminiApiKey = "") }
+                                    keyDraft = ""
+                                    resultText = ""
+                                    editingKey = true
+                                }
+                            }
+                            CleanPillButton(
+                                label = if (testingKey) "Verifying…" else "Connect & Verify",
+                                icon = if (testingKey) null else Icons.Default.Check,
+                                bg = canvas.accent,
+                                fg = Color.White,
+                                modifier = Modifier.weight(1.4f)
+                            ) {
+                                if (testingKey) return@CleanPillButton
+                                val clean = keyDraft.trim()
+                                if (clean.isBlank()) {
+                                    keyStatusError = "Paste your Gemini API key from Google AI Studio first."
+                                    return@CleanPillButton
+                                }
+                                testingKey = true
+                                keyStatusError = null
+                                scope.launch {
+                                    vm.connectGeminiApiKey(clean, selectedModel)
+                                        .onSuccess { (workingModel, models, warning) ->
+                                            if (models.isNotEmpty()) liveModels = models
+                                            vm.updateSettings {
+                                                it.copy(
+                                                    geminiApiKey = clean,
+                                                    geminiModel = workingModel
+                                                )
+                                            }
+                                            errorText = warning
+                                            editingKey = false
+                                        }
+                                        .onFailure { err ->
+                                            keyStatusError = vm.friendlyError(err)
+                                        }
+                                    testingKey = false
+                                }
+                            }
+                        }
+                    } else {
+                        // Connected Studio Mode
+                        Text(
+                            "What should Gemini help with?",
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            color = canvas.muted
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            CoWriterAction.entries.forEach { item ->
+                                CleanOptionChip(
+                                    label = item.label,
+                                    selected = action == item,
+                                    canvas = canvas
+                                ) {
+                                    action = item
+                                    errorText = null
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            action.subtitle,
+                            fontFamily = QuicksandFamily,
+                            fontSize = 11.sp,
+                            color = canvas.muted
+                        )
+
+                        if (selectedText.isNotBlank()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "Using highlighted passage (${selectedText.length} chars)",
+                                fontFamily = QuicksandFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.sp,
+                                color = canvas.accent,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(canvas.accent.copy(alpha = 0.12f))
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            "Writing Style",
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            color = canvas.muted
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            GeminiCoWriter.stylePresets.forEach { (id, label) ->
+                                CleanOptionChip(
+                                    label = label,
+                                    selected = stylePreset == id,
+                                    canvas = canvas
+                                ) { stylePreset = id }
+                            }
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            liveModels.forEach { (id, label) ->
+                                CleanOptionChip(
+                                    label = label,
+                                    selected = selectedModel == id,
+                                    canvas = canvas
+                                ) {
+                                    vm.updateSettings { it.copy(geminiModel = id) }
+                                }
+                            }
+                            if (manga.notes.isNotEmpty()) {
+                                CleanOptionChip(
+                                    label = "Notes (${manga.notes.size})",
+                                    selected = includeNotes,
+                                    canvas = canvas
+                                ) { includeNotes = !includeNotes }
+                            }
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(canvas.surface)
+                                .border(1.dp, canvas.divider, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            if (customPrompt.isEmpty()) {
+                                Text(
+                                    if (action == CoWriterAction.CUSTOM)
+                                        "Ask anything (e.g. 'Write a tense sword duel intro')…"
+                                    else
+                                        "Optional direction (e.g. 'end on a cliffhanger', 'add humor')…",
+                                    fontFamily = QuicksandFamily,
+                                    fontSize = 12.sp,
+                                    color = canvas.muted.copy(alpha = 0.65f)
+                                )
+                            }
+                            BasicTextField(
+                                value = customPrompt,
+                                onValueChange = { customPrompt = it },
+                                cursorBrush = SolidColor(canvas.accent),
+                                textStyle = TextStyle(
+                                    fontFamily = QuicksandFamily,
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp,
+                                    color = canvas.text
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 38.dp, max = 90.dp)
+                            )
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (generating) canvas.accent.copy(alpha = 0.65f) else canvas.accent)
+                                .clickable(enabled = !generating) { triggerGenerate() }
+                                .padding(vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            if (generating) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    "Gemini is writing…",
+                                    fontFamily = QuicksandFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = Color.White
+                                )
+                            } else {
+                                Icon(Icons.Default.AutoAwesome, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    "Generate with Gemini",
+                                    fontFamily = QuicksandFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = Color.White
+                                )
+                            }
+                        }
+
+                        if (errorText != null) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                errorText.orEmpty(),
+                                fontFamily = QuicksandFamily,
+                                fontSize = 12.sp,
+                                color = Color(0xFFE05263)
+                            )
+                        }
+
+                        if (resultText.isNotBlank()) {
+                            Spacer(Modifier.height(14.dp))
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(canvas.surface)
+                                    .border(1.dp, canvas.divider, RoundedCornerShape(14.dp))
+                                    .padding(14.dp)
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "Suggestion",
+                                        fontFamily = QuicksandFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        color = canvas.accent,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { triggerGenerate() },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Refresh,
+                                            contentDescription = "Regenerate",
+                                            tint = canvas.muted,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    resultText,
+                                    fontFamily = FontFamily.Serif,
+                                    fontSize = 14.sp,
+                                    lineHeight = 22.sp,
+                                    color = canvas.text
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    CleanPillButton(
+                                        label = if (selectedText.isNotBlank()) "Replace Selection" else "Insert at Cursor",
+                                        bg = canvas.accent,
+                                        fg = Color.White,
+                                        modifier = Modifier.weight(1f)
+                                    ) { onInsertAtCursor(resultText) }
+                                    CleanPillButton(
+                                        label = "Append",
+                                        bg = canvas.bg,
+                                        fg = canvas.text,
+                                        modifier = Modifier
+                                            .weight(0.75f)
+                                            .border(1.dp, canvas.divider, RoundedCornerShape(12.dp))
+                                    ) { onAppendToChapter(resultText) }
+                                }
+                                if (action == CoWriterAction.BRAINSTORM || action == CoWriterAction.CUSTOM) {
+                                    Spacer(Modifier.height(8.dp))
+                                    CleanPillButton(
+                                        label = "Save as Story Note",
+                                        icon = Icons.Default.Description,
+                                        bg = canvas.bg,
+                                        fg = canvas.accent,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .border(1.dp, canvas.accent.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                                    ) {
+                                        val title = if (action == CoWriterAction.BRAINSTORM) {
+                                            "AI Ideas · ${chapterTitle.ifBlank { "Chapter" }}"
+                                        } else {
+                                            customPrompt.trim().take(36).ifBlank { "AI Note" }
+                                        }
+                                        onSaveAsNote(title, resultText)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

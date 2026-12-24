@@ -641,6 +641,7 @@ fun NovelReaderScreen(
                         hasPrevChapter = prevChapter != null,
                         hasNextChapter = nextChapter != null,
                         effect = settings.novelPageTurnEffect,
+                        turnSpeed = settings.novelPageTurnSpeed,
                         paperBgColor = bgColor,
                         tapZonesEnabled = settings.readerTapZones,
                         reduceMotion = settings.reduceMotion,
@@ -1424,6 +1425,41 @@ fun NovelReaderScreen(
                                 ).forEach { (id, label) ->
                                     KizunaChip(label, selected = settings.novelPageTurnEffect == id) {
                                         vm.updateSettings { it.copy(novelPageTurnEffect = id) }
+                                    }
+                                }
+                            }
+                            if (settings.novelPageTurnEffect != "none") {
+                                val turnSpeed = settings.novelPageTurnSpeed.coerceIn(0.5f, 2.0f)
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    "turn speed · ${String.format("%.1fx", turnSpeed)}",
+                                    fontFamily = SilkscreenFamily,
+                                    fontSize = 8.sp,
+                                    color = palette.cardTextSoft
+                                )
+                                Slider(
+                                    value = turnSpeed,
+                                    onValueChange = { v ->
+                                        val snapped = (kotlin.math.round(v * 10f) / 10f).coerceIn(0.5f, 2.0f)
+                                        vm.updateSettings { it.copy(novelPageTurnSpeed = snapped) }
+                                    },
+                                    valueRange = 0.5f..2.0f,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = PinkHot,
+                                        activeTrackColor = LocalAccent.current,
+                                        inactiveTrackColor = Lilac.copy(alpha = 0.35f)
+                                    )
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf(
+                                        0.6f to "slow",
+                                        1.0f to "normal",
+                                        1.5f to "fast",
+                                        2.0f to "snappy"
+                                    ).forEach { (spd, label) ->
+                                        KizunaChip(label, selected = kotlin.math.abs(turnSpeed - spd) < 0.08f) {
+                                            vm.updateSettings { it.copy(novelPageTurnSpeed = spd) }
+                                        }
                                     }
                                 }
                             }

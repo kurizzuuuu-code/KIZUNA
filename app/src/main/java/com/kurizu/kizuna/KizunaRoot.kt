@@ -92,7 +92,8 @@ fun KizunaRoot(vm: KizunaViewModel) {
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route
-    val showTaskbar = route in mainRoutes
+    var shelfSelectionActive by remember { mutableStateOf(false) }
+    val showTaskbar = route in mainRoutes && !(route == "library" && shelfSelectionActive)
     val context = LocalContext.current
     val startDestination = remember { state.settings.startScreen.takeIf { it in mainRoutes } ?: "library" }
 
@@ -207,8 +208,14 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                 onChangeSort = { sort, asc ->
                                     vm.updateSettings { it.copy(librarySort = sort, librarySortAscending = asc) }
                                 },
+                                onAddCategory = { name, onCreated -> vm.addCategory(name, onCreated) },
+                                onSetCategories = { ids, add, remove -> vm.setMangasCategories(ids, add, remove) },
+                                onMarkRead = { ids -> vm.markMangasRead(ids, true) },
+                                onMarkUnread = { ids -> vm.markMangasRead(ids, false) },
+                                onDownloadMangas = { ids -> vm.downloadMangas(ids) },
                                 onDeleteMangas = { ids -> vm.deleteMangas(ids) },
-                                onDeleteDownloads = { ids -> vm.deleteDownloadsForMangas(ids) }
+                                onDeleteDownloads = { ids -> vm.deleteDownloadsForMangas(ids) },
+                                onSelectionModeChange = { active -> shelfSelectionActive = active }
                             )
                         }
                         composable("updates") {

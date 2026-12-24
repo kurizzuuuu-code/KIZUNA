@@ -148,6 +148,11 @@ data class Settings(
     val novelShowMiniBar: Boolean = true,
     val novelReadingMode: String = "vertical",       // "vertical" | "horizontal"
     val novelPageTurnEffect: String = "curl",        // "curl" (Apple 3D Real Page Turn) | "slide" | "none"
+    val novelPageTurnSpeed: Float = 1.0f,            // 0.5x (slow) .. 2.0x (fast)
+
+    // --------------------------------------------------------- ai co-writer
+    val geminiApiKey: String = "",
+    val geminiModel: String = "gemini-2.5-flash",
 
     // -------------------------------------------------------------- downloads
     val downloadOnlyOnWifi: Boolean = false,

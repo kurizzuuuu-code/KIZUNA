@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
@@ -85,6 +86,7 @@ fun RealPageCurlContainer(
     hasPrevChapter: Boolean,
     hasNextChapter: Boolean,
     effect: String,              // "curl" | "slide" | "none"
+    turnSpeed: Float = 1.0f,     // 0.5x (slow) .. 2.0x (fast)
     paperBgColor: Color,
     tapZonesEnabled: Boolean,
     reduceMotion: Boolean,
@@ -114,15 +116,21 @@ fun RealPageCurlContainer(
     val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
     val latestTapZones by rememberUpdatedState(tapZonesEnabled)
     val latestMode by rememberUpdatedState(effectiveMode)
+    val latestSpeed by rememberUpdatedState(turnSpeed.coerceIn(0.4f, 2.5f))
+
+    fun scaledMs(baseMs: Int): Int =
+        (baseMs / latestSpeed).toInt().coerceIn(110, 950)
 
     // Turn state: 0 = idle, +1 = turning forward (next), -1 = turning backward (prev)
     var turnDir by remember { mutableIntStateOf(0) }
     var isAnimating by remember { mutableStateOf(false) }
 
-    // Curl touch coordinates (in px) & corner Y (0f = top-right, h = bottom-right)
+    // Curl touch coordinates (in px), corner Y (0f = top-right, h = bottom-right),
+    // and peelZone: -1 = top corner, 0 = middle horizontal roll, +1 = bottom corner
     var touchX by remember { mutableFloatStateOf(0f) }
     var touchY by remember { mutableFloatStateOf(0f) }
     var cornerY by remember { mutableFloatStateOf(0f) }
+    var peelZone by remember { mutableIntStateOf(0) }
 
     // Slide progress (0f = resting, -w = moved left to next, +w = moved right to prev)
     var slideX by remember { mutableFloatStateOf(0f) }
@@ -178,7 +186,7 @@ fun RealPageCurlContainer(
                 turnDir = dir
                 val anim = Animatable(0f)
                 val target = if (dir > 0) -w else w
-                anim.animateTo(target, tween(240, easing = FastOutSlowInEasing)) {
+                anim.animateTo(target, tween(scaledMs(240), easing = FastOutSlowInEasing)) {
                     slideX = value
                 }
                 commitTurn(dir)
@@ -186,16 +194,31 @@ fun RealPageCurlContainer(
                 turnDir = 0
                 isAnimating = false
             } else {
-                // Apple Real Page Curl programmatic animation
-                val useTop = tapY != null && tapY < h * 0.42f
-                cornerY = if (useTop) 0f else h
-                val startY = if (useTop) h * 0.16f else h * 0.84f
-                val endY = if (useTop) h * 0.06f else h * 0.94f
+                // Apple Real Page Curl programmatic animation (top corner, middle horizontal roll, or bottom corner)
+                val zone = when {
+                    tapY == null -> 0
+                    tapY < h * 0.30f -> -1
+                    tapY > h * 0.70f -> 1
+                    else -> 0
+                }
+                peelZone = zone
+                cornerY = if (zone < 0) 0f else h
+                val startY = when {
+                    zone < 0 -> h * 0.16f
+                    zone > 0 -> h * 0.84f
+                    else -> h * 0.5f
+                }
+                val endY = when {
+                    zone < 0 -> h * 0.06f
+                    zone > 0 -> h * 0.94f
+                    else -> h * 0.5f
+                }
 
                 val startX = if (dir > 0) w * 0.94f else -w * 0.85f
                 val targetX = if (dir > 0) -w * 1.02f else w * 1.01f
                 val fromY = if (dir > 0) startY else endY
                 val toY = if (dir > 0) endY else startY
+                val dur = scaledMs(420)
 
                 // Initialize coordinates BEFORE showing the curl canvas to prevent frame-1 flash
                 touchX = startX
@@ -205,11 +228,11 @@ fun RealPageCurlContainer(
                 val xAnim = Animatable(startX)
                 val yAnim = Animatable(fromY)
                 val yJob = launch {
-                    yAnim.animateTo(toY, tween(420, easing = FastOutSlowInEasing)) {
+                    yAnim.animateTo(toY, tween(dur, easing = FastOutSlowInEasing)) {
                         touchY = value
                     }
                 }
-                xAnim.animateTo(targetX, tween(420, easing = FastOutSlowInEasing)) {
+                xAnim.animateTo(targetX, tween(dur, easing = FastOutSlowInEasing)) {
                     touchX = value
                 }
                 yJob.join()
@@ -292,14 +315,19 @@ fun RealPageCurlContainer(
 
                             if (!isCrossChapter && latestMode != "none") {
                                 if (latestMode == "curl") {
-                                    val useTop = downPos.y < h * 0.42f
-                                    cornerY = if (useTop) 0f else h
+                                    val zone = when {
+                                        downPos.y < h * 0.30f -> -1
+                                        downPos.y > h * 0.70f -> 1
+                                        else -> 0
+                                    }
+                                    peelZone = zone
+                                    cornerY = if (zone < 0) 0f else h
                                     touchX = if (dragDir > 0) {
                                         (w - 4f + totalDx * 1.35f).coerceIn(-w * 0.98f, w * 0.99f)
                                     } else {
                                         (-w * 0.92f + totalDx * 1.85f).coerceIn(-w * 0.98f, w * 0.99f)
                                     }
-                                    touchY = clampCurlY(change.position.y, h, cornerY)
+                                    touchY = if (zone == 0) h * 0.5f else clampCurlY(change.position.y, h, cornerY)
                                 } else {
                                     slideX = totalDx.coerceIn(-w, w)
                                 }
@@ -314,7 +342,7 @@ fun RealPageCurlContainer(
                                     } else {
                                         (-w * 0.92f + totalDx * 1.85f).coerceIn(-w * 0.98f, w * 0.99f)
                                     }
-                                    touchY = clampCurlY(change.position.y, h, cornerY)
+                                    touchY = if (peelZone == 0) h * 0.5f else clampCurlY(change.position.y, h, cornerY)
                                 } else {
                                     slideX = if (dragDir > 0) totalDx.coerceIn(-w, 0f) else totalDx.coerceIn(0f, w)
                                 }
@@ -340,7 +368,7 @@ fun RealPageCurlContainer(
                                     if (dragDir > 0) -w else w
                                 } else 0f
                                 val anim = Animatable(slideX)
-                                anim.animateTo(target, tween(210, easing = FastOutSlowInEasing)) {
+                                anim.animateTo(target, tween(scaledMs(210), easing = FastOutSlowInEasing)) {
                                     slideX = value
                                 }
                                 if (shouldCommit) commitTurn(dragDir)
@@ -352,21 +380,26 @@ fun RealPageCurlContainer(
                             // Finish or spring-back the Apple 3D page curl
                             scope.launch {
                                 isAnimating = true
-                                val endY = if (cornerY == 0f) h * 0.06f else h * 0.94f
+                                val endY = when {
+                                    peelZone == 0 -> h * 0.5f
+                                    cornerY == 0f -> h * 0.06f
+                                    else -> h * 0.94f
+                                }
                                 val targetX = when {
                                     dragDir > 0 && shouldCommit -> -w * 1.02f
                                     dragDir > 0 && !shouldCommit -> w * 1.01f
                                     dragDir < 0 && shouldCommit -> w * 1.01f
                                     else -> -w * 1.02f
                                 }
+                                val dur = scaledMs(280)
                                 val xAnim = Animatable(touchX)
                                 val yAnim = Animatable(touchY)
                                 val yJob = launch {
-                                    yAnim.animateTo(endY, tween(280, easing = FastOutSlowInEasing)) {
+                                    yAnim.animateTo(endY, tween(dur, easing = FastOutSlowInEasing)) {
                                         touchY = value
                                     }
                                 }
-                                xAnim.animateTo(targetX, tween(280, easing = FastOutSlowInEasing)) {
+                                xAnim.animateTo(targetX, tween(dur, easing = FastOutSlowInEasing)) {
                                     touchX = value
                                 }
                                 yJob.join()
@@ -454,14 +487,23 @@ fun RealPageCurlContainer(
             val underLayer = if (turnDir > 0) adjacentLayer else currentLayer
 
             Canvas(Modifier.fillMaxSize()) {
-                drawApplePageCurl(
-                    topLayer = topLayer,
-                    underLayer = underLayer,
-                    touchX = touchX,
-                    touchY = touchY,
-                    cornerY = cornerY,
-                    paperBgColor = paperBgColor
-                )
+                if (peelZone == 0) {
+                    drawMiddlePageCurl(
+                        topLayer = topLayer,
+                        underLayer = underLayer,
+                        touchX = touchX,
+                        paperBgColor = paperBgColor
+                    )
+                } else {
+                    drawApplePageCurl(
+                        topLayer = topLayer,
+                        underLayer = underLayer,
+                        touchX = touchX,
+                        touchY = touchY,
+                        cornerY = cornerY,
+                        paperBgColor = paperBgColor
+                    )
+                }
             }
         }
     }
@@ -815,4 +857,148 @@ private fun DrawScope.drawApplePageCurl(
         strokeWidth = 1.4f,
         cap = StrokeCap.Round
     )
+}
+
+/**
+ * Renders a realistic 3D cylindrical horizontal roll when peeling/swiping from the
+ * middle of the page edge (Apple Books / Moon+ Reader middle-edge peel).
+ */
+private fun DrawScope.drawMiddlePageCurl(
+    topLayer: GraphicsLayer,
+    underLayer: GraphicsLayer,
+    touchX: Float,
+    paperBgColor: Color
+) {
+    val w = size.width
+    val h = size.height
+    if (w <= 1f || h <= 1f) return
+
+    if (touchX >= w - 1.5f) {
+        drawLayer(topLayer)
+        return
+    }
+    if (touchX <= -w + 1.5f) {
+        drawLayer(underLayer)
+        return
+    }
+
+    val ax = touchX.coerceIn(-w * 0.99f, w - 2f)
+    val foldX = ((ax + w) * 0.5f).coerceIn(0f, w)
+    val isDarkPaper = paperBgColor.luminance() < 0.35f
+    val curlWidth = ((w - ax) * 0.35f).coerceIn(28f, w * 0.32f)
+
+    // ==================== LAYER 1: REVEALED UNDER PAGE + CAST SHADOW ====================
+    drawLayer(underLayer)
+
+    if (foldX < w) {
+        clipRect(left = foldX, top = 0f, right = w, bottom = h) {
+            val shadowSpan = (curlWidth * 0.95f).coerceIn(36f, w * 0.28f)
+            val maxAlpha = if (isDarkPaper) 0.72f else 0.38f
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colorStops = arrayOf(
+                        0.0f to Color.Black.copy(alpha = maxAlpha),
+                        0.28f to Color.Black.copy(alpha = maxAlpha * 0.52f),
+                        0.68f to Color.Black.copy(alpha = maxAlpha * 0.14f),
+                        1.0f to Color.Transparent
+                    ),
+                    startX = foldX,
+                    endX = foldX + shadowSpan
+                )
+            )
+        }
+    }
+
+    // ==================== LAYER 2: FLAT TOP PAGE + LIP SHADOW ====================
+    if (ax > 0.5f) {
+        clipRect(left = 0f, top = 0f, right = ax, bottom = h) {
+            drawLayer(topLayer)
+
+            val lipSpan = (curlWidth * 0.26f).coerceIn(12f, 36f)
+            val lipAlpha = if (isDarkPaper) 0.38f else 0.16f
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = lipAlpha)),
+                    startX = (ax - lipSpan).coerceAtLeast(0f),
+                    endX = ax
+                )
+            )
+        }
+    }
+
+    // ==================== LAYER 3: 3D ROLLING BACK OF CURLING PAGE ====================
+    val flapLeft = ax.coerceAtLeast(0f)
+    val flapRight = foldX.coerceIn(0f, w)
+    if (flapRight > flapLeft + 0.5f) {
+        clipRect(left = flapLeft, top = 0f, right = flapRight, bottom = h) {
+            val backPaperColor = if (isDarkPaper) {
+                Color(
+                    red = (paperBgColor.red + 0.06f).coerceAtMost(1f),
+                    green = (paperBgColor.green + 0.055f).coerceAtMost(1f),
+                    blue = (paperBgColor.blue + 0.075f).coerceAtMost(1f),
+                    alpha = 1f
+                )
+            } else {
+                Color(
+                    red = (paperBgColor.red * 0.965f).coerceIn(0f, 1f),
+                    green = (paperBgColor.green * 0.955f).coerceIn(0f, 1f),
+                    blue = (paperBgColor.blue * 0.94f).coerceIn(0f, 1f),
+                    alpha = 1f
+                )
+            }
+            drawRect(color = backPaperColor)
+
+            // Mirror-reflect current page horizontally across x = foldX
+            val reflectMatrix = AndroidMatrix().apply {
+                setValues(
+                    floatArrayOf(
+                        -1f, 0f, 2f * foldX,
+                        0f, 1f, 0f,
+                        0f, 0f, 1f
+                    )
+                )
+            }
+            val bleedPaint = Paint().apply {
+                alpha = if (isDarkPaper) 0.26f else 0.22f
+            }
+            val backBounds = Rect(flapLeft, 0f, flapRight, h)
+            drawIntoCanvas { canvas ->
+                canvas.saveLayer(backBounds, bleedPaint)
+                canvas.nativeCanvas.concat(reflectMatrix)
+                drawLayer(topLayer)
+                canvas.restore()
+            }
+
+            // 3D cylindrical lighting shader across the rolling vertical fold (foldX -> ax)
+            val distToTip = max(foldX - ax, curlWidth * 0.45f)
+            val highlightColor = if (isDarkPaper) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.42f)
+            val creaseShadow = if (isDarkPaper) Color.Black.copy(alpha = 0.55f) else Color.Black.copy(alpha = 0.24f)
+            val edgeShade = if (isDarkPaper) Color.Black.copy(alpha = 0.22f) else Color.Black.copy(alpha = 0.08f)
+            drawRect(
+                brush = Brush.linearGradient(
+                    colorStops = arrayOf(
+                        0.0f to creaseShadow,
+                        0.16f to highlightColor,
+                        0.42f to Color.Transparent,
+                        0.82f to edgeShade,
+                        1.0f to Color.Black.copy(alpha = if (isDarkPaper) 0.34f else 0.14f)
+                    ),
+                    start = Offset(foldX, h * 0.5f),
+                    end = Offset(foldX - distToTip, h * 0.5f)
+                )
+            )
+        }
+    }
+
+    // Crisp hairline paper rim along the lifted leading edge
+    if (ax > 0.5f && ax < w - 0.5f) {
+        val rimColor = if (isDarkPaper) Color.White.copy(alpha = 0.18f) else Color.Black.copy(alpha = 0.14f)
+        drawLine(
+            color = rimColor,
+            start = Offset(ax, 0f),
+            end = Offset(ax, h),
+            strokeWidth = 1.4f,
+            cap = StrokeCap.Round
+        )
+    }
 }

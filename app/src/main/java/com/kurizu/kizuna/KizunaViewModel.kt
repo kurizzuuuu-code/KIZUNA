@@ -421,6 +421,15 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun markMangasRead(mangaIds: Set<String>, read: Boolean) {
+        if (mangaIds.isEmpty()) return
+        viewModelScope.launch {
+            repo.markMangasReadState(mangaIds, read)
+            val label = if (read) "read" else "unread"
+            _message.emit("Marked ${mangaIds.size} title${if (mangaIds.size == 1) "" else "s"} as $label.")
+        }
+    }
+
     fun saveProgress(
         mangaId: String,
         chapterId: String,
@@ -484,10 +493,27 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
 
     // -------------------------------------------------------------- categories
 
-    fun addCategory(name: String) {
+    fun addCategory(name: String, onCreated: (com.kurizu.kizuna.data.Category) -> Unit = {}) {
         viewModelScope.launch {
             val category = repo.addCategory(name)
-            _message.emit(if (category != null) "Created “${category.name}”." else "Give the category a name first.")
+            if (category != null) {
+                onCreated(category)
+                _message.emit("Created “${category.name}”.")
+            } else {
+                _message.emit("Give the category a name first.")
+            }
+        }
+    }
+
+    fun setMangasCategories(
+        mangaIds: Set<String>,
+        addCategoryIds: Set<String>,
+        removeCategoryIds: Set<String>
+    ) {
+        if (mangaIds.isEmpty()) return
+        viewModelScope.launch {
+            repo.setMangasCategories(mangaIds, addCategoryIds, removeCategoryIds)
+            _message.emit("Updated categories for ${mangaIds.size} title${if (mangaIds.size == 1) "" else "s"}.")
         }
     }
 
@@ -918,6 +944,37 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val added = enqueueDownloads(targets.map { mangaId to it.id })
+        if (added > 0) {
+            _message.tryEmit("Queued $added chapter${if (added == 1) "" else "s"} for download.")
+            ensureDownloadWorker()
+        } else {
+            _message.tryEmit("Those chapters are already queued.")
+        }
+    }
+
+    fun downloadMangas(mangaIds: Set<String>) {
+        if (mangaIds.isEmpty()) return
+        val pairs = buildList {
+            state.value.library.filter { it.id in mangaIds }.forEach { manga ->
+                manga.readingOrderChapters.forEach { ch ->
+                    val downloadable = ch.pages.isEmpty() && (
+                        (manga.source == "mangadex" && ch.remoteId != null) ||
+                            manga.source.startsWith("ext:") ||
+                            (manga.source.startsWith("novel:") && ch.remoteId != null)
+                        )
+                    if (downloadable) add(manga.id to ch.id)
+                }
+            }
+        }
+        if (pairs.isEmpty()) {
+            _message.tryEmit("All chapters in the selected titles are already offline.")
+            return
+        }
+        if (state.value.settings.downloadOnlyOnWifi && !isOnWifi()) {
+            _message.tryEmit("Wi-Fi only downloads enabled — connect to Wi-Fi or turn it off in Settings.")
+            return
+        }
+        val added = enqueueDownloads(pairs)
         if (added > 0) {
             _message.tryEmit("Queued $added chapter${if (added == 1) "" else "s"} for download.")
             ensureDownloadWorker()
@@ -3046,6 +3103,54 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 _appUpdateProgress.value = null
                 _message.emit(friendlyError(t))
             }
+        }
+    }
+
+    suspend fun connectGeminiApiKey(
+        apiKey: String,
+        model: String = state.value.settings.geminiModel
+    ): Result<Triple<String, List<Pair<String, String>>, String?>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                com.kurizu.kizuna.data.GeminiCoWriter.connectAndVerify(apiKey, model)
+            }
+        }
+
+    suspend fun fetchGeminiModels(apiKey: String = state.value.settings.geminiApiKey): Result<List<Pair<String, String>>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                com.kurizu.kizuna.data.GeminiCoWriter.fetchAvailableModels(apiKey).take(8)
+            }
+        }
+
+    suspend fun runGeminiCoWriter(
+        action: com.kurizu.kizuna.data.CoWriterAction,
+        stylePreset: String,
+        novelTitle: String,
+        novelSynopsis: String,
+        chapterTitle: String,
+        chapterText: String,
+        selectedText: String,
+        storyNotes: List<com.kurizu.kizuna.data.StoryNote>,
+        includeNotes: Boolean,
+        customInstruction: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val s = state.value.settings
+        runCatching {
+            com.kurizu.kizuna.data.GeminiCoWriter.generate(
+                apiKey = s.geminiApiKey,
+                model = s.geminiModel,
+                action = action,
+                stylePreset = stylePreset,
+                novelTitle = novelTitle,
+                novelSynopsis = novelSynopsis,
+                chapterTitle = chapterTitle,
+                chapterText = chapterText,
+                selectedText = selectedText,
+                storyNotes = storyNotes,
+                includeNotes = includeNotes,
+                customInstruction = customInstruction
+            )
         }
     }
 
