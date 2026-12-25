@@ -6,10 +6,15 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import com.google.gson.GsonBuilder
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -22,9 +27,15 @@ import java.util.zip.ZipFile
 
 class KizunaRepository(private val context: Context) {
 
-    private val gson = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
+    private val gson = GsonBuilder().disableHtmlEscaping().create()
     private val stateFile = File(context.filesDir, "kizuna/library.json")
     private val mutex = Mutex()
+    private val persistMutex = Mutex()
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var persistJob: Job? = null
+    @Volatile
+    private var hasPendingPersist: Boolean = false
     private val _state = MutableStateFlow(PersistedState())
     val state: StateFlow<PersistedState> = _state.asStateFlow()
 
@@ -156,13 +167,43 @@ class KizunaRepository(private val context: Context) {
     }
 
     private suspend fun persist(value: PersistedState) = withContext(Dispatchers.IO) {
-        persistNow(value)
+        persistMutex.withLock {
+            hasPendingPersist = false
+            persistNow(value)
+        }
     }
 
-    private suspend fun update(block: (PersistedState) -> PersistedState) = mutex.withLock {
-        val next = block(_state.value)
-        _state.value = next
-        persist(next)
+    private fun schedulePersist() {
+        hasPendingPersist = true
+        persistJob?.cancel()
+        persistJob = persistScope.launch {
+            delay(350)
+            flushPersist()
+        }
+    }
+
+    suspend fun flushPersist() = withContext(Dispatchers.IO) {
+        if (!hasPendingPersist) return@withContext
+        persistMutex.withLock {
+            if (!hasPendingPersist) return@withLock
+            hasPendingPersist = false
+            persistNow(_state.value)
+        }
+    }
+
+    fun flushPersistAsync() {
+        if (!hasPendingPersist) return
+        persistJob?.cancel()
+        persistScope.launch { flushPersist() }
+    }
+
+    private suspend fun update(block: (PersistedState) -> PersistedState) {
+        mutex.withLock {
+            val next = block(_state.value)
+            if (next === _state.value) return
+            _state.value = next
+        }
+        schedulePersist()
     }
 
     // ---------------------------------------------------------------- imports

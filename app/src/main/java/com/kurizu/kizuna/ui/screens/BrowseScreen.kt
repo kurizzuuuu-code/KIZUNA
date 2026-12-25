@@ -1,9 +1,13 @@
 package com.kurizu.kizuna.ui.screens
 
+import androidx.activity.compose.BackHandler
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,6 +41,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
@@ -46,8 +51,10 @@ import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Storage
@@ -119,6 +126,7 @@ import com.kurizu.kizuna.ui.theme.SilkscreenFamily
 fun BrowseScreen(
     vm: KizunaViewModel,
     onOpenManga: (String) -> Unit,
+    onOpenReader: (String, String) -> Unit = { _, _ -> },
     onOpenWebView: (String, String) -> Unit = { _, _ -> }
 ) {
     val tab by vm.browseTab.collectAsStateWithLifecycle()
@@ -150,7 +158,7 @@ fun BrowseScreen(
         }
         when (tab) {
             "extensions" -> ExtensionsTab(vm)
-            else -> SourcesTab(vm, onOpenManga, activeSourceId, onOpenWebView)
+            else -> SourcesTab(vm, onOpenManga, onOpenReader, activeSourceId, onOpenWebView)
         }
     }
 }
@@ -198,6 +206,7 @@ private data class SourceEntry(
 private fun SourcesTab(
     vm: KizunaViewModel,
     onOpenManga: (String) -> Unit,
+    onOpenReader: (String, String) -> Unit,
     activeSourceId: String?,
     onOpenWebView: (String, String) -> Unit
 ) {
@@ -205,9 +214,9 @@ private fun SourcesTab(
     val installedExts by vm.installedExtensions.collectAsStateWithLifecycle()
 
     if (activeSourceId == null) {
-        SourceList(vm, state, installedExts, onOpenManga)
+        SourceList(vm, state, installedExts, onOpenManga, onOpenReader)
     } else {
-        SourceBrowser(vm, onOpenManga, activeSourceId, state, installedExts, onOpenWebView)
+        SourceBrowser(vm, onOpenManga, onOpenReader, activeSourceId, state, installedExts, onOpenWebView)
     }
 }
 
@@ -216,17 +225,30 @@ private fun SourceList(
     vm: KizunaViewModel,
     state: PersistedState,
     installedExts: List<ExtensionManager.InstalledExtension>,
-    onOpenManga: (String) -> Unit
+    onOpenManga: (String) -> Unit,
+    onOpenReader: (String, String) -> Unit
 ) {
     var query by rememberSaveable { mutableStateOf("") }
+    var mediaFilter by rememberSaveable { mutableStateOf("all") } // "all" | "manga" | "novels"
     var langFilter by rememberSaveable { mutableStateOf("en") }
+    var hideEmptyGlobal by rememberSaveable { mutableStateOf(false) }
     var selectedGlobal by remember { mutableStateOf<Pair<com.kurizu.kizuna.SourceSearchResult, RemoteManga>?>(null) }
+    var multiSelectedGlobal by remember { mutableStateOf<Map<String, Pair<String, RemoteManga>>>(emptyMap()) }
+    var globalChapterCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     val globalSearch by vm.globalSearch.collectAsStateWithLifecycle()
     val pinned = state.settings.pinnedSourceIds
+
+    val globalSelectMode = multiSelectedGlobal.isNotEmpty()
+    BackHandler(enabled = globalSelectMode) {
+        multiSelectedGlobal = emptyMap()
+    }
 
     LaunchedEffect(globalSearch.active, globalSearch.query) {
         if (globalSearch.active && globalSearch.query.isNotBlank() && query != globalSearch.query) {
             query = globalSearch.query
+        }
+        if (!globalSearch.active) {
+            multiSelectedGlobal = emptyMap()
         }
     }
 
@@ -266,15 +288,20 @@ private fun SourceList(
             .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.key == "en" }.thenByDescending { it.value })
             .map { it.key }
             .take(8)
-        listOf("en", "novels", "all") + top.filterNot { it == "en" }
+        listOf("en", "all") + top.filterNot { it == "en" }
     }
 
-    val visible = remember(entries, query, langFilter, pinned) {
+    val visible = remember(entries, query, mediaFilter, langFilter, pinned) {
         entries
             .filter { entry ->
+                val isNovelEntry = entry.badge == "light novel"
+                val matchesMedia = when (mediaFilter) {
+                    "manga" -> !isNovelEntry
+                    "novels" -> isNovelEntry
+                    else -> true
+                }
                 val matchesLang = when {
                     query.isNotBlank() -> true
-                    langFilter == "novels" -> entry.badge == "light novel"
                     langFilter == "all" -> true
                     entry.id in pinned -> true
                     entry.badge == "local" || entry.badge == "built-in" || entry.badge == "light novel" -> true
@@ -285,7 +312,7 @@ private fun SourceList(
                     entry.name.contains(query, ignoreCase = true) ||
                     entry.subtitle.contains(query, ignoreCase = true) ||
                     entry.language.contains(query, ignoreCase = true)
-                matchesLang && matchesQuery
+                matchesMedia && matchesLang && matchesQuery
             }
             .sortedWith(
                 compareByDescending<SourceEntry> { it.id in pinned }
@@ -294,8 +321,14 @@ private fun SourceList(
             )
     }
 
-    val searchableOnline = remember(entries, langFilter, pinned) {
-        entries.filter { it.id != "local" }
+    val searchableOnline = remember(entries, mediaFilter, langFilter, pinned) {
+        entries.filter { entry ->
+            entry.id != "local" && when (mediaFilter) {
+                "manga" -> entry.badge != "light novel"
+                "novels" -> entry.badge == "light novel"
+                else -> true
+            }
+        }
     }
 
     val pinnedOnline = remember(searchableOnline, pinned) {
@@ -308,7 +341,6 @@ private fun SourceList(
         } else {
             searchableOnline.filter { entry ->
                 when (langFilter) {
-                    "novels" -> entry.badge == "light novel"
                     "all" -> true
                     else -> entry.badge == "built-in" ||
                         entry.badge == "light novel" ||
@@ -329,12 +361,53 @@ private fun SourceList(
         }
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        item {
+    val globalMatches = remember(globalSearch.results, mediaFilter) {
+        globalSearch.results.filter { res ->
+            res.items.isNotEmpty() && when (mediaFilter) {
+                "manga" -> !res.sourceId.startsWith("novel:")
+                "novels" -> res.sourceId.startsWith("novel:")
+                else -> true
+            }
+        }
+    }
+
+    LaunchedEffect(hideEmptyGlobal, globalMatches) {
+        if (!hideEmptyGlobal) return@LaunchedEffect
+        val pending = buildList {
+            globalMatches.forEach { res ->
+                res.items.take(15).forEach { item ->
+                    val k = "${res.sourceId}:${item.id}"
+                    if (k !in globalChapterCounts) add(Triple(k, res.sourceId, item))
+                }
+            }
+        }
+        if (pending.isEmpty()) return@LaunchedEffect
+        val sem = kotlinx.coroutines.sync.Semaphore(3)
+        kotlinx.coroutines.coroutineScope {
+            pending.forEach { (k, sid, item) ->
+                launch {
+                    sem.acquire()
+                    try {
+                        val info = vm.fetchRemotePreview(sid, item)
+                        info.chapterCount?.let { cnt ->
+                            globalChapterCounts = globalChapterCounts + (k to cnt)
+                        }
+                    } finally {
+                        sem.release()
+                    }
+                }
+            }
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        // Anchored search bar + all/manga/novels filter header
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 PixelTextField(
                     value = query,
@@ -369,9 +442,43 @@ private fun SourceList(
                 Spacer(Modifier.width(8.dp))
                 PixelButton("go") { submitGlobalSearch() }
             }
-        }
 
-        item {
+            val palette = LocalKizunaPalette.current
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.chipBg)
+                    .border(2.dp, palette.border, RoundedCornerShape(12.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                listOf(
+                    "all" to "all",
+                    "manga" to "manga",
+                    "novels" to "novels"
+                ).forEach { (key, label) ->
+                    val active = mediaFilter == key
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (active) LocalAccent.current else Color.Transparent)
+                            .clickable { mediaFilter = key }
+                            .padding(vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            label,
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 8.sp,
+                            color = if (active) Ink else palette.chipText,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -381,13 +488,20 @@ private fun SourceList(
                     if (pinnedOnline.isNotEmpty()) {
                         "★ search uses ${pinnedOnline.size} pinned source${if (pinnedOnline.size == 1) "" else "s"} only"
                     } else {
-                        "no pinned sources · search scans all ${searchTargets.size} sources"
+                        "no pinned sources · search scans ${searchTargets.size} sources"
                     },
                     fontFamily = SilkscreenFamily,
                     fontSize = 7.sp,
                     color = Lilac,
                     modifier = Modifier.weight(1f)
                 )
+                if (globalSearch.active) {
+                    KizunaChip(
+                        text = "hide 0 ch",
+                        selected = hideEmptyGlobal,
+                        onClick = { hideEmptyGlobal = !hideEmptyGlobal }
+                    )
+                }
                 if (pinned.isNotEmpty()) {
                     KizunaChip(
                         text = "clear pins",
@@ -397,6 +511,15 @@ private fun SourceList(
                 }
             }
         }
+        Spacer(Modifier.height(6.dp))
+
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
 
         if (globalSearch.active) {
             item {
@@ -444,7 +567,8 @@ private fun SourceList(
                 }
             }
 
-            val withMatches = globalSearch.results.filter { it.items.isNotEmpty() }
+            val withMatches = globalMatches
+
             if (withMatches.isEmpty() && !globalSearch.searching) {
                 item {
                     WindowCard(title = "nothing.found", modifier = Modifier.fillMaxWidth()) {
@@ -459,6 +583,15 @@ private fun SourceList(
             }
 
             itemsIndexed(withMatches, key = { idx, res -> "gs:${res.sourceId}#$idx" }) { _, res ->
+                val filteredItems = remember(res.items, hideEmptyGlobal, globalChapterCounts) {
+                    val base = res.items.take(15)
+                    if (!hideEmptyGlobal) base
+                    else base.filter { item ->
+                        val cnt = globalChapterCounts["${res.sourceId}:${item.id}"]
+                        cnt == null || cnt > 0
+                    }
+                }
+                if (filteredItems.isNotEmpty()) {
                 Column(Modifier.fillMaxWidth()) {
                     Row(
                         Modifier
@@ -477,7 +610,7 @@ private fun SourceList(
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            "${res.language.uppercase()} · ${res.items.size}",
+                            "${res.language.uppercase()} · ${filteredItems.size}",
                             fontFamily = SilkscreenFamily,
                             fontSize = 7.sp,
                             color = Lilac
@@ -489,12 +622,33 @@ private fun SourceList(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         contentPadding = PaddingValues(bottom = 4.dp)
                     ) {
-                        itemsIndexed(res.items.take(15), key = { idx, item -> "${res.sourceId}:${item.id}#$idx" }) { _, item ->
+                        itemsIndexed(filteredItems, key = { idx, item -> "${res.sourceId}:${item.id}#$idx" }) { _, item ->
+                            val selKey = "${res.sourceId}:${item.id}"
+                            val isSel = selKey in multiSelectedGlobal
                             RemoteCard(
                                 item = item,
                                 isNovel = res.sourceId.startsWith("novel:"),
+                                selected = isSel,
+                                selectionMode = globalSelectMode,
                                 modifier = Modifier.width(128.dp),
-                                onOpen = { selectedGlobal = res to item },
+                                onLongClick = {
+                                    multiSelectedGlobal = if (isSel) {
+                                        multiSelectedGlobal - selKey
+                                    } else {
+                                        multiSelectedGlobal + (selKey to (res.sourceId to item))
+                                    }
+                                },
+                                onOpen = {
+                                    if (globalSelectMode) {
+                                        multiSelectedGlobal = if (isSel) {
+                                            multiSelectedGlobal - selKey
+                                        } else {
+                                            multiSelectedGlobal + (selKey to (res.sourceId to item))
+                                        }
+                                    } else {
+                                        selectedGlobal = res to item
+                                    }
+                                },
                                 onAdd = {
                                     when {
                                         res.sourceId == "mangadex" ->
@@ -512,6 +666,7 @@ private fun SourceList(
                             )
                         }
                     }
+                }
                 }
             }
         } else {
@@ -620,6 +775,43 @@ private fun SourceList(
                 }
             }
         }
+        }
+
+        if (globalSelectMode) {
+            val palette = LocalKizunaPalette.current
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(palette.cardBg)
+                    .border(2.dp, palette.border)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                IconButtonPixel(
+                    icon = Icons.Default.Close,
+                    contentDescription = "Cancel selection",
+                    accent = Mist,
+                    size = 32.dp,
+                    onClick = { multiSelectedGlobal = emptyMap() }
+                )
+                Text(
+                    "${multiSelectedGlobal.size} selected",
+                    fontFamily = SilkscreenFamily,
+                    fontSize = 8.sp,
+                    color = palette.cardText,
+                    modifier = Modifier.weight(1f)
+                )
+                PixelButton(
+                    text = "add (${multiSelectedGlobal.size})",
+                    icon = Icons.Default.Add
+                ) {
+                    val toAdd = multiSelectedGlobal.values.toList()
+                    multiSelectedGlobal = emptyMap()
+                    vm.addMultipleRemote(toAdd)
+                }
+            }
+        }
     }
 
     selectedGlobal?.let { (res, item) ->
@@ -629,6 +821,7 @@ private fun SourceList(
             badge = res.sourceName,
             vm = vm,
             onDismiss = { selectedGlobal = null },
+            onOpenReader = onOpenReader,
             onAdd = {
                 selectedGlobal = null
                 when {
@@ -778,6 +971,7 @@ private fun SourceRow(
 private fun SourceBrowser(
     vm: KizunaViewModel,
     onOpenManga: (String) -> Unit,
+    onOpenReader: (String, String) -> Unit,
     activeSourceId: String,
     state: PersistedState,
     installedExts: List<ExtensionManager.InstalledExtension>,
@@ -816,11 +1010,49 @@ private fun SourceBrowser(
     val browseState = if (extensionMode || novelMode) vm.extensionBrowse.collectAsStateWithLifecycle().value else vm.browse.collectAsStateWithLifecycle().value
     val localTitles = remember(state.library) { state.library.filter { it.source == "local" || it.source == "epub" || it.source == "studio" } }
     var query by rememberSaveable(activeSourceId) { mutableStateOf("") }
+    var hideEmpty by rememberSaveable(activeSourceId) { mutableStateOf(false) }
+    var chapterCounts by remember(activeSourceId) { mutableStateOf<Map<String, Int>>(emptyMap()) }
     var selected by remember { mutableStateOf<RemoteManga?>(null) }
+    var multiSelected by remember(activeSourceId) { mutableStateOf<Map<String, RemoteManga>>(emptyMap()) }
+    val selectMode = multiSelected.isNotEmpty()
+
+    BackHandler(enabled = selectMode) {
+        multiSelected = emptyMap()
+    }
 
     LaunchedEffect(activeSourceId) {
         if (activeSourceId == "mangadex") vm.loadPopular()
         if (extensionMode) vm.loadExtensionPopular()
+    }
+
+    LaunchedEffect(hideEmpty, browseState.items, activeSourceId) {
+        if (!hideEmpty) return@LaunchedEffect
+        val pending = browseState.items.filter { it.id !in chapterCounts }
+        if (pending.isEmpty()) return@LaunchedEffect
+        val sem = kotlinx.coroutines.sync.Semaphore(3)
+        kotlinx.coroutines.coroutineScope {
+            pending.forEach { item ->
+                launch {
+                    sem.acquire()
+                    try {
+                        val info = vm.fetchRemotePreview(activeSourceId, item)
+                        info.chapterCount?.let { cnt ->
+                            chapterCounts = chapterCounts + (item.id to cnt)
+                        }
+                    } finally {
+                        sem.release()
+                    }
+                }
+            }
+        }
+    }
+
+    val visibleItems = remember(browseState.items, hideEmpty, chapterCounts) {
+        if (!hideEmpty) browseState.items
+        else browseState.items.filter { item ->
+            val cnt = chapterCounts[item.id]
+            cnt == null || cnt > 0
+        }
     }
 
     if (activeSourceId == "local") {
@@ -828,13 +1060,16 @@ private fun SourceBrowser(
         return
     }
 
-    LazyVerticalGrid(
-        columns = GridCells.Adaptive(minSize = 138.dp),
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 28.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
+    Column(Modifier.fillMaxSize()) {
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 138.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 28.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Column {
                 Row(
@@ -957,6 +1192,11 @@ private fun SourceBrowser(
                             }
                         )
                     }
+                    KizunaChip(
+                        text = "hide 0 ch",
+                        selected = hideEmpty,
+                        onClick = { hideEmpty = !hideEmpty }
+                    )
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(
@@ -1077,11 +1317,23 @@ private fun SourceBrowser(
             }
         }
 
-        itemsIndexed(browseState.items, key = { index, item -> "${item.id}#$index" }) { _, item ->
+        itemsIndexed(visibleItems, key = { index, item -> "${item.id}#$index" }) { _, item ->
+            val isSel = item.id in multiSelected
             RemoteCard(
                 item = item,
                 isNovel = novelMode,
-                onOpen = { selected = item },
+                selected = isSel,
+                selectionMode = selectMode,
+                onLongClick = {
+                    multiSelected = if (isSel) multiSelected - item.id else multiSelected + (item.id to item)
+                },
+                onOpen = {
+                    if (selectMode) {
+                        multiSelected = if (isSel) multiSelected - item.id else multiSelected + (item.id to item)
+                    } else {
+                        selected = item
+                    }
+                },
                 onAdd = {
                     when {
                         novelMode -> vm.addNovelManga(activeSourceId, item) { id -> onOpenManga(id) }
@@ -1130,6 +1382,57 @@ private fun SourceBrowser(
                 }
             }
         }
+        }
+
+        if (selectMode) {
+            val palette = LocalKizunaPalette.current
+            val allVisibleSelected = visibleItems.isNotEmpty() && visibleItems.all { it.id in multiSelected }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(palette.cardBg)
+                    .border(2.dp, palette.border)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                IconButtonPixel(
+                    icon = Icons.Default.Close,
+                    contentDescription = "Cancel selection",
+                    accent = Mist,
+                    size = 32.dp,
+                    onClick = { multiSelected = emptyMap() }
+                )
+                Text(
+                    "${multiSelected.size} selected",
+                    fontFamily = SilkscreenFamily,
+                    fontSize = 8.sp,
+                    color = palette.cardText,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButtonPixel(
+                    icon = Icons.Default.SelectAll,
+                    contentDescription = if (allVisibleSelected) "Deselect all" else "Select all",
+                    accent = if (allVisibleSelected) LocalAccent.current else Mist,
+                    size = 32.dp,
+                    onClick = {
+                        multiSelected = if (allVisibleSelected) {
+                            emptyMap()
+                        } else {
+                            visibleItems.associateBy { it.id }
+                        }
+                    }
+                )
+                PixelButton(
+                    text = "add (${multiSelected.size})",
+                    icon = Icons.Default.Add
+                ) {
+                    val toAdd = multiSelected.values.map { activeSourceId to it }
+                    multiSelected = emptyMap()
+                    vm.addMultipleRemote(toAdd)
+                }
+            }
+        }
     }
 
     selected?.let { item ->
@@ -1139,6 +1442,7 @@ private fun SourceBrowser(
             badge = sourceName,
             vm = vm,
             onDismiss = { selected = null },
+            onOpenReader = onOpenReader,
             onAdd = {
                 val target = item
                 selected = null
@@ -1737,17 +2041,21 @@ private fun hostOf(url: String): String {
 
 // ------------------------------------------------------------- remote cards
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RemoteCard(
     item: RemoteManga,
     isNovel: Boolean = false,
+    selected: Boolean = false,
+    selectionMode: Boolean = false,
     modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
     onOpen: () -> Unit,
     onAdd: () -> Unit
 ) {
     Column(
         modifier
-            .clickable(onClick = onOpen)
+            .combinedClickable(onClick = onOpen, onLongClick = onLongClick)
             .padding(bottom = 2.dp)
     ) {
         Box(
@@ -1768,7 +2076,11 @@ private fun RemoteCard(
                     .fillMaxSize()
                     .clip(RoundedCornerShape(14.dp))
                     .background(InkSoft)
-                    .border(3.dp, Ink, RoundedCornerShape(14.dp))
+                    .border(
+                        if (selected) 3.5.dp else 3.dp,
+                        if (selected) PinkHot else Ink,
+                        RoundedCornerShape(14.dp)
+                    )
             ) {
                 CoverArt(item.coverUrl, Modifier.fillMaxSize(), item.title)
                 Box(
@@ -1780,6 +2092,13 @@ private fun RemoteCard(
                             )
                         )
                 )
+                if (selected) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(PinkHot.copy(alpha = 0.22f))
+                    )
+                }
                 MediaTypeBadge(
                     isNovel = isNovel,
                     modifier = Modifier
@@ -1787,13 +2106,28 @@ private fun RemoteCard(
                         .padding(7.dp)
                 )
                 Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) {
-                    IconButtonPixel(
-                        icon = Icons.Default.Add,
-                        contentDescription = "Add to shelf",
-                        accent = LocalAccent.current,
-                        size = 30.dp,
-                        onClick = onAdd
-                    )
+                    if (selectionMode) {
+                        Box(
+                            Modifier
+                                .size(26.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(if (selected) PinkHot else Ink.copy(alpha = 0.72f))
+                                .border(2.dp, Paper, RoundedCornerShape(7.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (selected) {
+                                Icon(Icons.Default.Check, null, tint = Paper, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    } else {
+                        IconButtonPixel(
+                            icon = Icons.Default.Add,
+                            contentDescription = "Add to shelf",
+                            accent = LocalAccent.current,
+                            size = 30.dp,
+                            onClick = onAdd
+                        )
+                    }
                 }
                 Column(Modifier.align(Alignment.BottomStart).padding(9.dp)) {
                     Text(
@@ -1829,15 +2163,22 @@ private fun RemoteDetailDialog(
     badge: String,
     vm: KizunaViewModel,
     onDismiss: () -> Unit,
+    onOpenReader: (String, String) -> Unit = { _, _ -> },
     onAdd: () -> Unit
 ) {
     val palette = LocalKizunaPalette.current
     var preview by remember(sourceId, item.id) { mutableStateOf(RemotePreviewInfo(loading = true)) }
+    var newestFirst by remember(sourceId, item.id) { mutableStateOf(false) }
     LaunchedEffect(sourceId, item.id) {
         preview = vm.fetchRemotePreview(sourceId, item)
     }
     val displayAuthor = preview.author ?: item.author
     val displayDesc = preview.description ?: item.description
+    val previewManga = preview.previewManga
+    val previewChapters = remember(previewManga, newestFirst) {
+        val ordered = previewManga?.readingOrderChapters.orEmpty()
+        if (newestFirst) ordered.reversed() else ordered
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1857,10 +2198,13 @@ private fun RemoteDetailDialog(
                     .fillMaxWidth()
             ) {
                 Column(
-                    Modifier
-                        .heightIn(max = 540.dp)
-                        .verticalScroll(rememberScrollState())
+                    Modifier.heightIn(max = 620.dp)
                 ) {
+                    Column(
+                        Modifier
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState())
+                    ) {
                     Row {
                         Box(
                             Modifier
@@ -1970,15 +2314,122 @@ private fun RemoteDetailDialog(
                             }
                         }
                     }
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(12.dp))
                     Text(
                         displayDesc.ifBlank { "No synopsis yet. Still looks interesting though." },
                         fontFamily = QuicksandFamily,
-                        fontSize = 13.sp,
-                        lineHeight = 20.sp,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
                         color = palette.cardTextSoft
                     )
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "chapters (${previewChapters.size})",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 8.sp,
+                            color = palette.cardText,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (previewChapters.size > 1) {
+                            KizunaChip(
+                                text = if (newestFirst) "newest ↑" else "oldest ↓",
+                                selected = newestFirst
+                            ) { newestFirst = !newestFirst }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    when {
+                        preview.loading -> {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 14.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                KizunaLoadingMascot(size = 44.dp, showBar = false)
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    "loading chapters...",
+                                    fontFamily = SilkscreenFamily,
+                                    fontSize = 8.sp,
+                                    color = palette.cardTextSoft
+                                )
+                            }
+                        }
+                        previewChapters.isEmpty() -> {
+                            Text(
+                                "No chapters found on this source yet.",
+                                fontFamily = QuicksandFamily,
+                                fontSize = 12.sp,
+                                color = palette.cardTextSoft,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        }
+                        else -> {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 220.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                items(previewChapters, key = { it.id }) { ch ->
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(9.dp))
+                                            .background(palette.chipBg)
+                                            .border(1.5.dp, palette.border, RoundedCornerShape(9.dp))
+                                            .clickable {
+                                                val targetManga = previewManga ?: return@clickable
+                                                vm.setPreviewManga(targetManga)
+                                                onOpenReader(targetManga.id, ch.id)
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            ch.number.ifBlank { "•" },
+                                            fontFamily = SilkscreenFamily,
+                                            fontSize = 8.sp,
+                                            color = Ink,
+                                            maxLines = 1,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(LocalAccent.current)
+                                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            ch.title,
+                                            fontFamily = QuicksandFamily,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp,
+                                            color = palette.cardText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Icon(
+                                            Icons.Default.PlayArrow,
+                                            contentDescription = "Preview chapter",
+                                            tint = palette.cardTextSoft,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    }
+                    Spacer(Modifier.height(12.dp))
                     PixelButton(
                         text = "add to shelf",
                         icon = Icons.Default.Add,

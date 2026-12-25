@@ -133,7 +133,9 @@ fun ReaderScreen(
     onOpenReader: (String, String) -> Unit = { _, _ -> },
     onOpenWriter: (String, String) -> Unit = { _, _ -> }
 ) {
+    val previewManga by vm.previewManga.collectAsStateWithLifecycle()
     val manga = state.library.firstOrNull { it.id == mangaId }
+        ?: previewManga?.takeIf { it.id == mangaId }
     val chapter = manga?.chapters?.firstOrNull { it.id == chapterId }
     val context = LocalContext.current
     val view = LocalView.current

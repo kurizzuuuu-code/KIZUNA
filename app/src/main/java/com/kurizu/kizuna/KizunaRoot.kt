@@ -248,6 +248,7 @@ fun KizunaRoot(vm: KizunaViewModel) {
                             BrowseScreen(
                                 vm = vm,
                                 onOpenManga = ::openManga,
+                                onOpenReader = ::openReader,
                                 onOpenWebView = ::openWebView
                             )
                         }

@@ -26,17 +26,20 @@ import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ColorLens
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -63,6 +66,7 @@ import com.kurizu.kizuna.KizunaViewModel
 import com.kurizu.kizuna.data.Category
 import com.kurizu.kizuna.data.PersistedState
 import com.kurizu.kizuna.ui.components.CoverArt
+import com.kurizu.kizuna.ui.components.ColorWheelDialog
 import com.kurizu.kizuna.ui.components.IconButtonPixel
 import com.kurizu.kizuna.ui.components.KizunaChip
 import com.kurizu.kizuna.ui.components.PixelButton
@@ -73,6 +77,7 @@ import com.kurizu.kizuna.ui.components.Sticker
 import com.kurizu.kizuna.ui.components.WindowCard
 import com.kurizu.kizuna.ui.components.relativeTime
 import com.kurizu.kizuna.ui.theme.ChangoFamily
+import com.kurizu.kizuna.ui.theme.Coral
 import com.kurizu.kizuna.ui.theme.Cyan
 import com.kurizu.kizuna.ui.theme.GaeguFamily
 import com.kurizu.kizuna.ui.theme.Ink
@@ -81,14 +86,19 @@ import com.kurizu.kizuna.ui.theme.Lilac
 import com.kurizu.kizuna.ui.theme.Lime
 import com.kurizu.kizuna.ui.theme.LocalAccent
 import com.kurizu.kizuna.ui.theme.LocalKizunaPalette
+import com.kurizu.kizuna.ui.theme.Mint
 import com.kurizu.kizuna.ui.theme.Mist
 import com.kurizu.kizuna.ui.theme.Orchid
 import com.kurizu.kizuna.ui.theme.Paper
+import com.kurizu.kizuna.ui.theme.Peach
 import com.kurizu.kizuna.ui.theme.Pink
 import com.kurizu.kizuna.ui.theme.PinkHot
 import com.kurizu.kizuna.ui.theme.QuicksandFamily
 import com.kurizu.kizuna.ui.theme.SilkscreenFamily
+import com.kurizu.kizuna.ui.theme.Sky
 import com.kurizu.kizuna.ui.theme.Yellow
+import com.kurizu.kizuna.ui.theme.accentColor
+import com.kurizu.kizuna.ui.theme.parseHexColor
 
 @Composable
 fun MoreScreen(
@@ -110,6 +120,8 @@ fun MoreScreen(
     var confirmRestore by remember { mutableStateOf(false) }
     var renameCategory by remember { mutableStateOf<Category?>(null) }
     var newCategory by remember { mutableStateOf("") }
+    var showAccentWheel by remember { mutableStateOf(false) }
+    var showThemeWheel by remember { mutableStateOf(false) }
 
     val localCount = remember(state.library) { state.library.count { it.source == "local" } }
     val offlineChapters = remember(state.library) {
@@ -400,13 +412,199 @@ fun MoreScreen(
                 titleIcon = Icons.Default.Tune,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                SettingLabel("theme")
+                // Theme
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "theme",
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 8.sp,
+                        color = palette.cardTextSoft,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        settings.themeMode,
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 7.sp,
+                        color = LocalAccent.current
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
                 ChipRow(
-                    options = listOf("light" to "light", "dark" to "dark", "pink" to "pink"),
+                    options = listOf(
+                        "light" to "light",
+                        "dark" to "dark",
+                        "pink" to "pink",
+                        "amoled" to "amoled",
+                        "matcha" to "matcha",
+                        "ocean" to "ocean",
+                        "custom" to "custom"
+                    ),
                     selected = settings.themeMode,
                     onSelect = { value -> vm.updateSettings { it.copy(themeMode = value) } }
                 )
-                Spacer(Modifier.height(14.dp))
+                if (settings.themeMode == "custom") {
+                    Spacer(Modifier.height(8.dp))
+                    val customSwatch = parseHexColor(settings.customThemeColor) ?: Orchid
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.chipBg)
+                            .border(1.5.dp, palette.border.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 8.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showThemeWheel = true }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(customSwatch)
+                                    .border(2.dp, palette.border, CircleShape)
+                            )
+                            Column {
+                                Text(
+                                    "base color",
+                                    fontFamily = QuicksandFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                    color = palette.cardText
+                                )
+                                Text(
+                                    settings.customThemeColor,
+                                    fontFamily = SilkscreenFamily,
+                                    fontSize = 7.sp,
+                                    color = palette.cardTextSoft
+                                )
+                            }
+                        }
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.cardBgDim)
+                                .border(1.5.dp, palette.border, RoundedCornerShape(8.dp))
+                                .padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            listOf(true to "dark", false to "light").forEach { (isDarkChoice, lbl) ->
+                                val active = settings.customThemeDark == isDarkChoice
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (active) LocalAccent.current else androidx.compose.ui.graphics.Color.Transparent)
+                                        .clickable { vm.updateSettings { it.copy(customThemeDark = isDarkChoice) } }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        lbl,
+                                        fontFamily = SilkscreenFamily,
+                                        fontSize = 7.sp,
+                                        color = if (active) Ink else palette.cardTextSoft
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider(color = palette.border.copy(alpha = 0.14f), thickness = 1.dp)
+                Spacer(Modifier.height(12.dp))
+
+                // Accent color
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "accent color",
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 8.sp,
+                        color = palette.cardTextSoft,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        settings.accent.lowercase(),
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 7.sp,
+                        color = LocalAccent.current
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                val presetAccents = listOf(
+                    "pink" to Pink,
+                    "coral" to Coral,
+                    "peach" to Peach,
+                    "yellow" to Yellow,
+                    "lime" to Lime,
+                    "mint" to Mint,
+                    "cyan" to Cyan,
+                    "sky" to Sky,
+                    "orchid" to Orchid
+                )
+                val isCustomAccent = settings.accent.startsWith("#")
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(
+                                androidx.compose.ui.graphics.Brush.sweepGradient(
+                                    listOf(PinkHot, Yellow, Lime, Cyan, Orchid, PinkHot)
+                                )
+                            )
+                            .border(
+                                if (isCustomAccent) 3.dp else 2.dp,
+                                if (isCustomAccent) palette.border else Lilac,
+                                CircleShape
+                            )
+                            .clickable { showAccentWheel = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            Modifier
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .background(if (isCustomAccent) accentColor(settings.accent) else Paper)
+                                .border(1.5.dp, Ink, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.ColorLens,
+                                contentDescription = "Custom color wheel",
+                                tint = Ink,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                    }
+                    presetAccents.forEach { (name, color) ->
+                        AccentDot(name = name, color = color, selected = settings.accent == name) {
+                            vm.updateSettings { it.copy(accent = name) }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider(color = palette.border.copy(alpha = 0.14f), thickness = 1.dp)
+                Spacer(Modifier.height(12.dp))
+
+                // Start screen
                 SettingLabel("start screen")
                 ChipRow(
                     options = listOf(
@@ -419,25 +617,11 @@ fun MoreScreen(
                     selected = settings.startScreen,
                     onSelect = { value -> vm.updateSettings { it.copy(startScreen = value) } }
                 )
-                Spacer(Modifier.height(14.dp))
-                SettingLabel("accent color")
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf(
-                        "pink" to Pink,
-                        "lime" to Lime,
-                        "cyan" to Cyan,
-                        "yellow" to Yellow,
-                        "orchid" to Orchid
-                    ).forEach { (name, color) ->
-                        AccentDot(name = name, color = color, selected = settings.accent == name) {
-                            vm.updateSettings { it.copy(accent = name) }
-                        }
-                    }
-                }
-                Spacer(Modifier.height(14.dp))
+
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = palette.border.copy(alpha = 0.14f), thickness = 1.dp)
+                Spacer(Modifier.height(6.dp))
+
                 SettingToggle(
                     title = "reduce motion",
                     subtitle = "stops the twinkling pixel background",
@@ -448,6 +632,67 @@ fun MoreScreen(
                     subtitle = "asks before closing Kizuna from the shelf",
                     checked = settings.confirmExit
                 ) { vm.updateSettings { it.copy(confirmExit = !it.confirmExit) } }
+            }
+        }
+
+        // ------------------------------------------------------- cozy ambience
+        item {
+            WindowCard(
+                title = "ambience.cfg",
+                badge = if (settings.ambientEnabled) settings.ambientTrack else "off",
+                titleIcon = Icons.Default.MusicNote,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                SettingToggle(
+                    title = "cozy ambience",
+                    subtitle = "play soft rain, cafe, or lo-fi loops while using Kizuna",
+                    checked = settings.ambientEnabled
+                ) { vm.updateSettings { it.copy(ambientEnabled = !it.ambientEnabled) } }
+
+                if (settings.ambientEnabled) {
+                    Spacer(Modifier.height(10.dp))
+                    HorizontalDivider(color = palette.border.copy(alpha = 0.14f), thickness = 1.dp)
+                    Spacer(Modifier.height(10.dp))
+                    SettingLabel("soundscape")
+                    ChipRow(
+                        options = listOf(
+                            "rain" to "rain",
+                            "cafe" to "cafe",
+                            "lofi" to "lo-fi"
+                        ),
+                        selected = settings.ambientTrack,
+                        onSelect = { track -> vm.updateSettings { it.copy(ambientTrack = track) } }
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "volume",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 8.sp,
+                            color = palette.cardTextSoft,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            "${(settings.ambientVolume * 100).toInt()}%",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 8.sp,
+                            color = LocalAccent.current
+                        )
+                    }
+                    Slider(
+                        value = settings.ambientVolume.coerceIn(0.05f, 1f),
+                        onValueChange = { v -> vm.updateSettings { it.copy(ambientVolume = v) } },
+                        valueRange = 0.05f..1f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = LocalAccent.current,
+                            activeTrackColor = LocalAccent.current,
+                            inactiveTrackColor = Lilac.copy(alpha = 0.35f)
+                        )
+                    )
+                }
             }
         }
 
@@ -1058,6 +1303,30 @@ fun MoreScreen(
         )
     }
 
+    if (showAccentWheel) {
+        ColorWheelDialog(
+            title = "accent.wheel",
+            initialColor = accentColor(settings.accent),
+            onSelect = { hex ->
+                vm.updateSettings { it.copy(accent = hex) }
+                showAccentWheel = false
+            },
+            onDismiss = { showAccentWheel = false }
+        )
+    }
+
+    if (showThemeWheel) {
+        ColorWheelDialog(
+            title = "theme.wheel",
+            initialColor = parseHexColor(settings.customThemeColor) ?: Orchid,
+            onSelect = { hex ->
+                vm.updateSettings { it.copy(themeMode = "custom", customThemeColor = hex) }
+                showThemeWheel = false
+            },
+            onDismiss = { showThemeWheel = false }
+        )
+    }
+
     if (confirmDeleteImports) {
         AlertDialog(
             onDismissRequest = { confirmDeleteImports = false },
@@ -1208,7 +1477,7 @@ private fun AccentDot(
 ) {
     Box(
         Modifier
-            .size(38.dp)
+            .size(34.dp)
             .clip(CircleShape)
             .background(color)
             .border(if (selected) 3.dp else 2.dp, if (selected) Ink else Lilac, CircleShape)

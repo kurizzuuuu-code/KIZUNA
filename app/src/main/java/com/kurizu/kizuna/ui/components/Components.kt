@@ -599,8 +599,34 @@ fun CoverArt(
             )
         }
     } else {
+        val coverModel = remember(src, attempt) {
+            when {
+                src.startsWith("asset:") -> ImageRequest.Builder(context)
+                    .data("file:///android_asset/" + src.removePrefix("asset:"))
+                    .size(480, 720)
+                    .precision(coil.size.Precision.INEXACT)
+                    .build()
+                src.startsWith("http") -> ImageRequest.Builder(context)
+                    .data(src)
+                    .size(480, 720)
+                    .precision(coil.size.Precision.INEXACT)
+                    .crossfade(160)
+                    .apply {
+                        if (attempt > 0) {
+                            memoryCacheKey("$src#retry$attempt")
+                            diskCacheKey("$src#retry$attempt")
+                        }
+                    }
+                    .build()
+                else -> ImageRequest.Builder(context)
+                    .data(File(src))
+                    .size(480, 720)
+                    .precision(coil.size.Precision.INEXACT)
+                    .build()
+            }
+        }
         AsyncImage(
-            model = imageModel(context, src, attempt),
+            model = coverModel,
             contentDescription = contentDescription,
             contentScale = contentScale,
             placeholder = ColorPainter(InkSoft),

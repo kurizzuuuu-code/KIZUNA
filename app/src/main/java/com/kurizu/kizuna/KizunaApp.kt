@@ -53,17 +53,30 @@ class KizunaApp : Application(), ImageLoaderFactory {
                 .build()
         }
         .allowHardware(true)
-        .crossfade(220)
+        .crossfade(180)
         .memoryCache {
             MemoryCache.Builder(this)
-                .maxSizePercent(0.20)
+                .maxSizePercent(0.18)
                 .build()
         }
         .diskCache {
             DiskCache.Builder()
                 .directory(cacheDir.resolve("image_cache"))
-                .maxSizeBytes(256L * 1024 * 1024)
+                .maxSizeBytes(96L * 1024 * 1024)
                 .build()
         }
         .build()
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            runCatching { coil.Coil.imageLoader(this).memoryCache?.clear() }
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        runCatching { coil.Coil.imageLoader(this).memoryCache?.clear() }
+    }
 }

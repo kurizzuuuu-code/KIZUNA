@@ -69,16 +69,43 @@ class MainActivity : ComponentActivity() {
                     vm.checkForAppUpdate(silent = false)
                 }
             }
+            LaunchedEffect(
+                state.settings.ambientEnabled,
+                state.settings.ambientTrack,
+                state.settings.ambientVolume
+            ) {
+                com.kurizu.kizuna.data.AmbientAudioPlayer.sync(
+                    context = this@MainActivity,
+                    enabled = state.settings.ambientEnabled,
+                    track = state.settings.ambientTrack,
+                    volume = state.settings.ambientVolume
+                )
+            }
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_RESUME) vm.reloadExtensions()
+                    when (event) {
+                        Lifecycle.Event.ON_RESUME -> {
+                            vm.reloadExtensions()
+                            com.kurizu.kizuna.data.AmbientAudioPlayer.setForeground(this@MainActivity, true)
+                        }
+                        Lifecycle.Event.ON_STOP -> {
+                            com.kurizu.kizuna.data.AmbientAudioPlayer.setForeground(this@MainActivity, false)
+                            com.kurizu.kizuna.data.KizunaRepository.get(this@MainActivity).flushPersistAsync()
+                        }
+                        else -> Unit
+                    }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
-                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                onDispose {
+                    lifecycleOwner.lifecycle.removeObserver(observer)
+                    com.kurizu.kizuna.data.AmbientAudioPlayer.release()
+                }
             }
             KizunaTheme(
                 accentName = state.settings.accent,
-                themeMode = state.settings.themeMode
+                themeMode = state.settings.themeMode,
+                customThemeColor = state.settings.customThemeColor,
+                customThemeDark = state.settings.customThemeDark
             ) {
                 KizunaRoot(vm)
             }

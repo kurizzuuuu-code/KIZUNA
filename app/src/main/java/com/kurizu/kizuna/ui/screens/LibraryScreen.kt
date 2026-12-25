@@ -165,6 +165,15 @@ fun LibraryScreen(
     }
     val novelCount = remember(library) { library.count { it.isNovel } }
     val mangaCount = remember(library) { library.count { !it.isNovel } }
+    val categoryCounts = remember(library) {
+        val counts = HashMap<String, Int>()
+        library.forEach { manga ->
+            manga.categoryIds.forEach { catId ->
+                counts[catId] = (counts[catId] ?: 0) + 1
+            }
+        }
+        counts
+    }
     val visible = remember(library, query, typeFilter, filter, activeCategoryFilter, settings.librarySort, settings.librarySortAscending) {
         val filtered = library.filter { manga ->
             val matchesType = if (activeCategoryFilter != null) {
@@ -362,7 +371,7 @@ fun LibraryScreen(
                         }
                     }
                     sortedCategories.forEach { cat ->
-                        val catCount = library.count { cat.id in it.categoryIds }
+                        val catCount = categoryCounts[cat.id] ?: 0
                         val active = activeCategoryFilter == cat.id
                         Box(
                             Modifier

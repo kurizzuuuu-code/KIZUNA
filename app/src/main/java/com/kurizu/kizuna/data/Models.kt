@@ -106,6 +106,8 @@ data class Settings(
     // ---------------------------------------------------------------- general
     val accent: String = "pink",
     val themeMode: String = "light",
+    val customThemeColor: String = "#5B2C8E",
+    val customThemeDark: Boolean = true,
     val startScreen: String = "library",
     val confirmExit: Boolean = false,
     val reduceMotion: Boolean = false,
@@ -153,6 +155,11 @@ data class Settings(
     // --------------------------------------------------------- ai co-writer
     val geminiApiKey: String = "",
     val geminiModel: String = "gemini-2.5-flash",
+
+    // -------------------------------------------------------- cozy ambience
+    val ambientEnabled: Boolean = false,             // always off by default on fresh install
+    val ambientTrack: String = "rain",               // "rain" | "cafe" | "lofi"
+    val ambientVolume: Float = 0.45f,                // 0.05f .. 1.0f
 
     // -------------------------------------------------------------- downloads
     val downloadOnlyOnWifi: Boolean = false,

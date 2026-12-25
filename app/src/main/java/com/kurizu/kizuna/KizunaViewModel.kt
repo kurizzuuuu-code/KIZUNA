@@ -63,6 +63,7 @@ data class RemotePreviewInfo(
     val latestChapter: String? = null,
     val description: String? = null,
     val author: String? = null,
+    val previewManga: Manga? = null,
     val loading: Boolean = true,
     val error: Boolean = false
 )
@@ -131,6 +132,14 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _busy = MutableStateFlow<String?>(null)
     val busy = _busy.asStateFlow()
+
+    /** Transient unshelved manga opened for chapter preview/verification from Browse. */
+    private val _previewManga = MutableStateFlow<Manga?>(null)
+    val previewManga = _previewManga.asStateFlow()
+
+    fun setPreviewManga(manga: Manga?) {
+        _previewManga.value = manga
+    }
 
     private val _refreshing = MutableStateFlow(false)
     val refreshing = _refreshing.asStateFlow()
@@ -437,6 +446,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         totalPages: Int = 0,
         markRead: Boolean = false
     ) {
+        if (mangaId.startsWith("preview-") || state.value.library.none { it.id == mangaId }) return
         viewModelScope.launch {
             val settings = state.value.settings
             val finished = markRead || (totalPages > 0 && page >= totalPages - 1)
@@ -1347,6 +1357,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun novelParagraphsFor(mangaId: String, chapterId: String): Result<List<String>> =
         withContext(Dispatchers.IO) {
             val manga = state.value.library.firstOrNull { it.id == mangaId }
+                ?: _previewManga.value?.takeIf { it.id == mangaId }
                 ?: return@withContext Result.failure(IOException("That light novel is no longer on your shelf."))
             val chapter = manga.chapters.firstOrNull { it.id == chapterId }
                 ?: return@withContext Result.failure(IOException("That chapter is gone."))
@@ -1393,6 +1404,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun pagesFor(mangaId: String, chapterId: String, prefetch: Boolean = true): Result<List<String>> =
         withContext(Dispatchers.IO) {
             val manga = state.value.library.firstOrNull { it.id == mangaId }
+                ?: _previewManga.value?.takeIf { it.id == mangaId }
                 ?: return@withContext Result.failure(IOException("That manga is no longer on your shelf."))
             val chapter = manga.chapters.firstOrNull { it.id == chapterId }
                 ?: return@withContext Result.failure(IOException("That chapter is gone."))
@@ -1754,24 +1766,56 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 kotlinx.coroutines.withTimeout(15_000L) {
                     if (sourceId == "mangadex") {
                         val chapters = api.chapters(remote.id)
+                        val built = remote.toManga(chapters)
+                        val previewId = "preview-mdx-${remote.id}"
                         RemotePreviewInfo(
-                            chapterCount = chapters.size,
+                            chapterCount = built.chapters.size,
                             latestChapter = chapters.firstOrNull()?.let { ch ->
                                 ch.title.ifBlank { "Chapter ${ch.number}" }
                             },
                             description = remote.description.takeIf { it.isNotBlank() },
                             author = remote.author.takeIf { it.isNotBlank() },
+                            previewManga = built.copy(id = previewId),
                             loading = false
                         )
                     } else if (sourceId.startsWith("novel:")) {
                         val source = NovelSourceRegistry.byId(sourceId)
                             ?: return@withTimeout RemotePreviewInfo(loading = false, error = true)
                         val detail = source.fetchDetail(remote.id, remote)
+                        val now = System.currentTimeMillis()
+                        val chapters = detail.chapters.mapIndexed { idx, ch ->
+                            Chapter(
+                                id = "nov-${source.id}-${ch.url.hashCode().toUInt()}",
+                                title = ch.title,
+                                number = ch.number,
+                                pages = emptyList(),
+                                pageCountHint = 0,
+                                remoteId = ch.url,
+                                addedAt = now + idx
+                            )
+                        }
+                        val previewId = "preview-nov-${source.id}-${remote.id.hashCode().toUInt()}"
+                        val built = Manga(
+                            id = previewId,
+                            title = detail.title.ifBlank { remote.title },
+                            author = detail.author.ifBlank { remote.author },
+                            description = detail.description.ifBlank { remote.description },
+                            cover = detail.coverUrl.ifBlank { remote.coverUrl },
+                            source = source.id,
+                            remoteId = remote.id,
+                            status = "plan",
+                            publicationStatus = detail.status.ifBlank { remote.publicationStatus },
+                            tags = detail.tags.ifEmpty { remote.tags },
+                            chapters = chapters,
+                            addedAt = now,
+                            latestAt = now
+                        )
                         RemotePreviewInfo(
-                            chapterCount = detail.chapters.size,
+                            chapterCount = chapters.size,
                             latestChapter = detail.chapters.lastOrNull()?.title,
                             description = detail.description.takeIf { it.isNotBlank() },
                             author = detail.author.takeIf { it.isNotBlank() },
+                            previewManga = built,
                             loading = false
                         )
                     } else {
@@ -1787,13 +1831,16 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                             fetchDetails = remote.description.isBlank() || remote.author.isBlank(),
                             fetchChapters = true
                         )
+                        val built = extensionUpdateToManga(source, update.manga, update.chapters)
+                        val previewId = "preview-ext-$sid-${remote.id.hashCode().toUInt()}"
                         RemotePreviewInfo(
-                            chapterCount = update.chapters.size,
+                            chapterCount = built.chapters.size,
                             latestChapter = update.chapters.firstOrNull()?.name,
                             description = update.manga.description?.takeIf { it.isNotBlank() }
                                 ?: remote.description.takeIf { it.isNotBlank() },
                             author = update.manga.author?.takeIf { it.isNotBlank() }
                                 ?: remote.author.takeIf { it.isNotBlank() },
+                            previewManga = built.copy(id = previewId),
                             loading = false
                         )
                     }
@@ -2394,6 +2441,78 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     ImageHeaders.register(cover, headers)
                 }
             }
+        }
+    }
+
+    fun addMultipleRemote(targets: List<Pair<String, RemoteManga>>) {
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            var addedCount = 0
+            var skippedCount = 0
+            targets.forEachIndexed { idx, (sourceId, remote) ->
+                _busy.value = "adding ${idx + 1}/${targets.size}: ${remote.title.take(24)}..."
+                val added = runCatching {
+                    when {
+                        sourceId == "mangadex" -> {
+                            val chapters = api.chapters(remote.id)
+                            repo.addManga(remote.toManga(chapters))
+                        }
+                        sourceId.startsWith("novel:") -> {
+                            val source = NovelSourceRegistry.byId(sourceId) ?: return@runCatching false
+                            val detail = withContext(Dispatchers.IO) { source.fetchDetail(remote.id, remote) }
+                            if (detail.chapters.isEmpty()) return@runCatching false
+                            val now = System.currentTimeMillis()
+                            val chapters = detail.chapters.mapIndexed { cIdx, ch ->
+                                Chapter(
+                                    id = "nov-${source.id}-${ch.url.hashCode().toUInt()}",
+                                    title = ch.title,
+                                    number = ch.number,
+                                    pages = emptyList(),
+                                    pageCountHint = 0,
+                                    remoteId = ch.url,
+                                    addedAt = now + cIdx
+                                )
+                            }
+                            repo.addManga(
+                                Manga(
+                                    id = "nov-${source.id}-${remote.id.hashCode().toUInt()}",
+                                    title = detail.title.ifBlank { remote.title },
+                                    author = detail.author.ifBlank { remote.author },
+                                    description = detail.description.ifBlank { remote.description },
+                                    cover = detail.coverUrl.ifBlank { remote.coverUrl },
+                                    source = source.id,
+                                    remoteId = remote.id,
+                                    status = "plan",
+                                    publicationStatus = detail.status.ifBlank { remote.publicationStatus },
+                                    tags = detail.tags.ifEmpty { remote.tags },
+                                    chapters = chapters,
+                                    addedAt = now,
+                                    latestAt = now
+                                )
+                            )
+                        }
+                        else -> {
+                            val sid = sourceId.removePrefix("ext:").toLongOrNull() ?: return@runCatching false
+                            val source = extensionManager.sourceById(sid) ?: return@runCatching false
+                            val smanga = extensionMangaMap[remote.id]?.second
+                                ?: SManga.create().apply { url = remote.id; title = remote.title }
+                            val update = withContext(Dispatchers.IO) {
+                                source.getMangaUpdate(smanga, emptyList(), true, true)
+                            }
+                            repo.addManga(extensionUpdateToManga(source, update.manga, update.chapters))
+                        }
+                    }
+                }.getOrDefault(false)
+                if (added) addedCount++ else skippedCount++
+            }
+            _busy.value = null
+            refreshStorage()
+            val msg = buildString {
+                append("Added $addedCount title${if (addedCount == 1) "" else "s"} to your shelf")
+                if (skippedCount > 0) append(" ($skippedCount already on shelf or empty)")
+                append(".")
+            }
+            _message.emit(msg)
         }
     }
 
