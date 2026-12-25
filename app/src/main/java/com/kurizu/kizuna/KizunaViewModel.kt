@@ -2681,7 +2681,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             description = smanga.description?.takeIf { it.isNotBlank() } ?: fallback?.description.orEmpty(),
             cover = resolvedCover,
             source = "ext:${source.id}",
-            remoteId = smanga.url.ifBlank { fallback?.id.orEmpty() },
+            remoteId = smanga.url.ifBlank { fallback?.id.orEmpty() }.takeIf { it.isNotBlank() },
             status = statusString(smanga.status),
             tags = smanga.getGenres()?.takeIf { it.isNotEmpty() } ?: fallback?.tags.orEmpty(),
             chapters = chapters,

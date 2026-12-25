@@ -42,10 +42,17 @@ interface CatalogueSource : Source {
         // never throw away a valid chapter list.
         val updatedChapters = if (fetchChapters) getChapterList(manga) else chapters
         val updatedManga = if (fetchDetails) {
-            if (fetchChapters) {
+            val fetched = if (fetchChapters) {
                 runCatching { getMangaDetails(manga) }.getOrElse { manga }
             } else {
                 getMangaDetails(manga)
+            }
+            // Many Tachiyomi/Mihon extensions construct a fresh SManga in mangaDetailsParse
+            // without copying url/title/thumbnail_url back from the input SManga.
+            fetched.apply {
+                if (url.isBlank()) url = manga.url
+                if (title.isBlank()) title = manga.title
+                if (thumbnail_url.isNullOrBlank()) thumbnail_url = manga.thumbnail_url
             }
         } else {
             manga

@@ -97,6 +97,19 @@ class KizunaRepository(private val context: Context) {
             next = next.copy(library = dedupedLibrary)
             changed = true
         }
+        var blankRemoteFixed = false
+        val cleanedRemotes = next.library.map { manga ->
+            if (manga.remoteId != null && manga.remoteId.isBlank()) {
+                blankRemoteFixed = true
+                manga.copy(remoteId = null)
+            } else {
+                manga
+            }
+        }
+        if (blankRemoteFixed) {
+            next = next.copy(library = cleanedRemotes)
+            changed = true
+        }
         if (changed) persistNow(next)
         _state.value = next
     }
@@ -434,12 +447,16 @@ class KizunaRepository(private val context: Context) {
 
     suspend fun addManga(manga: Manga): Boolean = mutex.withLock {
         val current = _state.value
-        val exists = current.library.any {
-            it.id == manga.id ||
-                (manga.remoteId != null && it.source == manga.source && it.remoteId == manga.remoteId)
+        val normalizedIncoming = manga.copy(remoteId = manga.remoteId?.trim()?.takeIf { it.isNotBlank() })
+        val incomingKey = normalizedIncoming.remoteId?.trimEnd('/')
+        val exists = current.library.any { existing ->
+            existing.id == normalizedIncoming.id ||
+                (incomingKey != null &&
+                    existing.source == normalizedIncoming.source &&
+                    existing.remoteId?.trim()?.trimEnd('/') == incomingKey)
         }
         if (exists) return@withLock false
-        val next = current.copy(library = current.library + manga)
+        val next = current.copy(library = current.library + normalizedIncoming)
         _state.value = next
         persist(next)
         true
