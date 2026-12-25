@@ -6,8 +6,6 @@ import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
-import kotlinx.coroutines.async
-import kotlinx.coroutines.supervisorScope
 import rx.Observable
 import tachiyomi.core.common.util.lang.awaitSingle
 
@@ -37,10 +35,22 @@ interface CatalogueSource : Source {
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = supervisorScope {
-        val asyncManga = if (fetchDetails) async { fetchMangaDetails(manga).awaitSingle() } else null
-        val asyncChapters = if (fetchChapters) async { fetchChapterList(manga).awaitSingle() } else null
-        SMangaUpdate(asyncManga?.await() ?: manga, asyncChapters?.await() ?: chapters)
+    ): SMangaUpdate {
+        // Fetch sequentially rather than hammering the same URL twice concurrently
+        // (avoids instant 429/403 rate-limit blocks on nhentai, Asura, MangaBat, etc.),
+        // and isolate a details parse failure when chapters were also requested so we
+        // never throw away a valid chapter list.
+        val updatedChapters = if (fetchChapters) getChapterList(manga) else chapters
+        val updatedManga = if (fetchDetails) {
+            if (fetchChapters) {
+                runCatching { getMangaDetails(manga) }.getOrElse { manga }
+            } else {
+                getMangaDetails(manga)
+            }
+        } else {
+            manga
+        }
+        return SMangaUpdate(updatedManga, updatedChapters)
     }
 
     @Suppress("DEPRECATION")

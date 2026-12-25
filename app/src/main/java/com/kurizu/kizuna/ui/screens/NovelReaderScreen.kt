@@ -51,9 +51,17 @@ import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -114,6 +122,7 @@ import com.kurizu.kizuna.KizunaViewModel
 import com.kurizu.kizuna.data.Bookmark
 import com.kurizu.kizuna.data.Chapter
 import com.kurizu.kizuna.data.Manga
+import com.kurizu.kizuna.data.NovelTtsEngine
 import com.kurizu.kizuna.data.Settings
 import com.kurizu.kizuna.ui.components.IconButtonPixel
 import com.kurizu.kizuna.ui.components.KizunaChip
@@ -216,6 +225,11 @@ fun NovelReaderScreen(
     var searchMatchIdx by remember(chapter.id, searchQuery) { mutableIntStateOf(0) }
     var lightboxImage by remember { mutableStateOf<String?>(null) }
     var selectedParagraph by remember { mutableStateOf<Triple<String, Int, String>?>(null) } // (chapterId, idx, text)
+    var ttsVisible by remember { mutableStateOf(false) }
+    var ttsPlaying by remember { mutableStateOf(false) }
+    var ttsBlockIdx by remember(chapter.id) { mutableIntStateOf(-1) }
+    var ttsError by remember { mutableStateOf<String?>(null) }
+    var showTtsTune by remember { mutableStateOf(false) }
 
     // Live clock & phone battery percentage for the Moon+ Reader mini bottom bar
     var clockText by remember { mutableStateOf("") }
@@ -467,6 +481,50 @@ fun NovelReaderScreen(
         val activeGlobalIdx = readingChapters.indexOfFirst { it.id == activeChapter.id }
         val prevChapter = if (activeGlobalIdx > 0) readingChapters.getOrNull(activeGlobalIdx - 1) else null
         val nextChapter = if (activeGlobalIdx >= 0) readingChapters.getOrNull(activeGlobalIdx + 1) else null
+
+        val latestNextChapter by rememberUpdatedState(nextChapter)
+        val latestFirstBlocksCount by rememberUpdatedState(firstBlocksCount)
+        val ttsEngine = remember(chapter.id) {
+            NovelTtsEngine(
+                context = context,
+                onBlockChange = { idx -> ttsBlockIdx = idx },
+                onPlayingChange = { playing -> ttsPlaying = playing },
+                onChapterDone = {
+                    val nxt = latestNextChapter
+                    if (nxt != null) {
+                        vm.saveProgress(
+                            mangaId = manga.id,
+                            chapterId = chapter.id,
+                            page = (latestFirstBlocksCount - 1).coerceAtLeast(0),
+                            totalPages = latestFirstBlocksCount.coerceAtLeast(1),
+                            markRead = true
+                        )
+                        onOpenReader(manga.id, nxt.id)
+                    }
+                },
+                onError = { msg -> ttsError = msg }
+            )
+        }
+        DisposableEffect(ttsEngine) {
+            onDispose { ttsEngine.shutdown() }
+        }
+        LaunchedEffect(settings.ttsSpeed) { ttsEngine.setRate(settings.ttsSpeed) }
+        LaunchedEffect(settings.ttsPitch) { ttsEngine.setPitch(settings.ttsPitch) }
+
+        // Auto-follow spoken paragraph in both vertical and horizontal modes
+        LaunchedEffect(ttsBlockIdx, isHorizontal, pagedPages) {
+            if (ttsBlockIdx < 0) return@LaunchedEffect
+            if (isHorizontal) {
+                if (pagedPages.isNotEmpty()) {
+                    val targetPage = findPageForBlock(pagedPages, ttsBlockIdx)
+                    if (targetPage != pagedIndex) pagedIndex = targetPage
+                }
+            } else {
+                val targetFeedIdx = (activeChapterStartFeedIdx + 1 + ttsBlockIdx)
+                    .coerceIn(0, (feedItems.lastIndex).coerceAtLeast(0))
+                runCatching { listState.animateScrollToItem(targetFeedIdx) }
+            }
+        }
 
         val reachedBottomOfFeed by remember(feedItems.size, isHorizontal, safePagedIndex, pagedPages.size) {
             derivedStateOf {
@@ -728,6 +786,7 @@ fun NovelReaderScreen(
                                     is NovelPageSlice.TextSlice -> {
                                         val q = searchQuery.trim()
                                         val isMatch = q.length >= 2 && slice.text.contains(q, ignoreCase = true)
+                                        val isTtsSpeaking = ttsBlockIdx >= 0 && slice.chapterId == chapter.id && slice.blockIndex == ttsBlockIdx
                                         val isBookmarkedPara = bookmarks.any {
                                             it.mangaId == manga.id &&
                                                 it.chapterId == slice.chapterId &&
@@ -744,6 +803,10 @@ fun NovelReaderScreen(
                                                 .fillMaxWidth()
                                                 .then(
                                                     when {
+                                                        isTtsSpeaking -> Modifier
+                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .background(LocalAccent.current.copy(alpha = 0.30f))
+                                                            .padding(horizontal = 6.dp, vertical = 3.dp)
                                                         isMatch -> Modifier
                                                             .clip(RoundedCornerShape(6.dp))
                                                             .background(LocalAccent.current.copy(alpha = 0.26f))
@@ -847,6 +910,7 @@ fun NovelReaderScreen(
                         is NovelFeedItem.TextBlock -> {
                             val q = searchQuery.trim()
                             val isMatch = q.length >= 2 && item.text.contains(q, ignoreCase = true)
+                            val isTtsSpeaking = ttsBlockIdx >= 0 && item.chapter.id == chapter.id && item.blockIndex == ttsBlockIdx
                             val isBookmarkedPara = bookmarks.any {
                                 it.mangaId == manga.id && it.chapterId == item.chapter.id && it.page == item.blockIndex
                             }
@@ -861,6 +925,10 @@ fun NovelReaderScreen(
                                     .fillMaxWidth()
                                     .then(
                                         when {
+                                            isTtsSpeaking -> Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(LocalAccent.current.copy(alpha = 0.30f))
+                                                .padding(horizontal = 6.dp, vertical = 3.dp)
                                             isMatch -> Modifier
                                                 .clip(RoundedCornerShape(6.dp))
                                                 .background(LocalAccent.current.copy(alpha = 0.26f))
@@ -989,12 +1057,149 @@ fun NovelReaderScreen(
                 }
             }
 
+            if (settings.readerWarmTint > 0.01f) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(Color(0xFFFF9838).copy(alpha = settings.readerWarmTint.coerceIn(0f, 0.7f) * 0.45f))
+                )
+            }
+
             if (settings.readerBrightness < 0.99f) {
                 Box(
                     Modifier
                         .fillMaxSize()
                         .background(Color.Black.copy(alpha = (1f - settings.readerBrightness) * 0.72f))
                 )
+            }
+
+            // Offline TTS Audiobook Mini Player Bar
+            AnimatedVisibility(
+                visible = ttsVisible && !chrome,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 14.dp, vertical = if (settings.novelShowMiniBar) 44.dp else 16.dp)
+            ) {
+                val palette = LocalKizunaPalette.current
+                Column(
+                    Modifier
+                        .widthIn(max = 440.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.cardBg.copy(alpha = 0.96f))
+                        .border(2.dp, palette.border, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        IconButtonPixel(
+                            icon = Icons.Default.SkipPrevious,
+                            contentDescription = "Previous paragraph",
+                            accent = Mist,
+                            size = 32.dp
+                        ) { ttsEngine.skipPrev() }
+                        IconButtonPixel(
+                            icon = if (ttsPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (ttsPlaying) "Pause narration" else "Play narration",
+                            accent = LocalAccent.current,
+                            size = 36.dp
+                        ) {
+                            ttsError = null
+                            if (ttsPlaying) {
+                                ttsEngine.pause()
+                            } else {
+                                val startAt = if (ttsBlockIdx >= 0) ttsBlockIdx else currentParagraph
+                                ttsEngine.play(firstBlocks, startAt)
+                            }
+                        }
+                        IconButtonPixel(
+                            icon = Icons.Default.SkipNext,
+                            contentDescription = "Next paragraph",
+                            accent = Mist,
+                            size = 32.dp
+                        ) { ttsEngine.skipNext() }
+                        Spacer(Modifier.weight(1f))
+                        val speedLabel = String.format("%.2gx", settings.ttsSpeed)
+                        KizunaChip(text = speedLabel, selected = false) {
+                            val steps = listOf(0.8f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+                            val nextIdx = (steps.indexOfFirst { kotlin.math.abs(it - settings.ttsSpeed) < 0.08f } + 1) % steps.size
+                            vm.updateSettings { it.copy(ttsSpeed = steps[nextIdx]) }
+                        }
+                        IconButtonPixel(
+                            icon = Icons.Default.Tune,
+                            contentDescription = "Voice pitch & speed",
+                            accent = if (showTtsTune) LocalAccent.current else Mist,
+                            size = 32.dp
+                        ) { showTtsTune = !showTtsTune }
+                        IconButtonPixel(
+                            icon = Icons.Default.Close,
+                            contentDescription = "Close audiobook player",
+                            accent = Mist,
+                            size = 32.dp
+                        ) {
+                            ttsEngine.stop()
+                            ttsVisible = false
+                            showTtsTune = false
+                        }
+                    }
+                    if (ttsError != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            ttsError.orEmpty(),
+                            fontFamily = QuicksandFamily,
+                            fontSize = 11.sp,
+                            color = PinkHot
+                        )
+                    }
+                    if (showTtsTune) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "speed · ${String.format("%.2fx", settings.ttsSpeed)}",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 7.sp,
+                            color = palette.cardTextSoft
+                        )
+                        Slider(
+                            value = settings.ttsSpeed.coerceIn(0.6f, 2.0f),
+                            onValueChange = { v ->
+                                val snapped = (kotlin.math.round(v * 20f) / 20f).coerceIn(0.6f, 2.0f)
+                                vm.updateSettings { it.copy(ttsSpeed = snapped) }
+                            },
+                            valueRange = 0.6f..2.0f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = PinkHot,
+                                activeTrackColor = LocalAccent.current,
+                                inactiveTrackColor = Lilac.copy(alpha = 0.35f)
+                            ),
+                            modifier = Modifier.height(26.dp)
+                        )
+                        Text(
+                            "pitch · ${String.format("%.2fx", settings.ttsPitch)}",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 7.sp,
+                            color = palette.cardTextSoft
+                        )
+                        Slider(
+                            value = settings.ttsPitch.coerceIn(0.7f, 1.4f),
+                            onValueChange = { v ->
+                                val snapped = (kotlin.math.round(v * 20f) / 20f).coerceIn(0.7f, 1.4f)
+                                vm.updateSettings { it.copy(ttsPitch = snapped) }
+                            },
+                            valueRange = 0.7f..1.4f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = PinkHot,
+                                activeTrackColor = LocalAccent.current,
+                                inactiveTrackColor = Lilac.copy(alpha = 0.35f)
+                            ),
+                            modifier = Modifier.height(26.dp)
+                        )
+                    }
+                }
             }
 
             // Top chrome bar + optional in-chapter search bar
@@ -1051,6 +1256,26 @@ fun NovelReaderScreen(
                             )
                             Spacer(Modifier.width(5.dp))
                         }
+                        IconButtonPixel(
+                            icon = Icons.Default.Headphones,
+                            contentDescription = "Audiobook (TTS)",
+                            accent = if (ttsVisible || ttsPlaying) LocalAccent.current else Mist,
+                            size = 34.dp,
+                            onClick = {
+                                if (!ttsVisible) {
+                                    ttsVisible = true
+                                    chrome = false
+                                    if (!ttsPlaying) {
+                                        val startAt = if (ttsBlockIdx >= 0) ttsBlockIdx else currentParagraph
+                                        ttsEngine.play(firstBlocks, startAt)
+                                    }
+                                } else {
+                                    ttsEngine.stop()
+                                    ttsVisible = false
+                                }
+                            }
+                        )
+                        Spacer(Modifier.width(5.dp))
                         IconButtonPixel(
                             icon = Icons.Default.Search,
                             contentDescription = "Search in chapter",

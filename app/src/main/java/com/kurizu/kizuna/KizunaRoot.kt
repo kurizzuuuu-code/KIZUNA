@@ -302,10 +302,16 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                 navArgument("title") { type = NavType.StringType; defaultValue = "webview" }
                             )
                         ) { backEntry ->
+                            val targetUrl = backEntry.arguments?.getString("url").orEmpty()
+                            val matchedUa = remember(targetUrl) { vm.userAgentForWebView(targetUrl) }
                             WebViewScreen(
-                                url = backEntry.arguments?.getString("url").orEmpty(),
+                                url = targetUrl,
                                 title = backEntry.arguments?.getString("title").orEmpty(),
-                                onBack = { nav.popBackStack() }
+                                userAgent = matchedUa,
+                                onBack = {
+                                    vm.clearRemotePreviewCache()
+                                    nav.popBackStack()
+                                }
                             )
                         }
                         composable(

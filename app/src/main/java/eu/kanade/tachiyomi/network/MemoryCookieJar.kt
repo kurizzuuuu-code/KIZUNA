@@ -36,6 +36,13 @@ class MemoryCookieJar : CookieJar {
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         val merged = LinkedHashMap<String, Cookie>()
+        synchronized(store) {
+            purgeExpired()
+            store.values.flatten().filter { it.matches(url) }.forEach { cookie ->
+                merged[cookie.name] = cookie
+            }
+        }
+        // WebView CookieManager always wins for matching names (e.g. fresh cf_clearance after user check)
         runCatching {
             val raw = CookieManager.getInstance().getCookie(url.toString())
             if (!raw.isNullOrBlank()) {
@@ -43,12 +50,6 @@ class MemoryCookieJar : CookieJar {
                     val parsed = Cookie.parse(url, pair.trim())
                     if (parsed != null) merged[parsed.name] = parsed
                 }
-            }
-        }
-        synchronized(store) {
-            purgeExpired()
-            store.values.flatten().filter { it.matches(url) }.forEach { cookie ->
-                merged.putIfAbsent(cookie.name, cookie)
             }
         }
         return merged.values.toList()
@@ -60,10 +61,22 @@ class MemoryCookieJar : CookieJar {
             val cm = CookieManager.getInstance()
             cm.flush()
             val raw = cm.getCookie(rawUrl) ?: return@runCatching
-            val parsed = raw.split(';').mapNotNull { Cookie.parse(httpUrl, it.trim()) }
+            val hostParts = httpUrl.host.split('.')
+            val apexDomain = if (hostParts.size >= 2) {
+                hostParts.takeLast(2).joinToString(".")
+            } else {
+                httpUrl.host
+            }
+            val parsed = raw.split(';').mapNotNull { part ->
+                val trimmed = part.trim()
+                if (trimmed.isBlank()) return@mapNotNull null
+                // Store with apex domain so subdomains (e.g. api.site.com / www.site.com) also receive clearance cookies
+                Cookie.parse(httpUrl, "$trimmed; Domain=$apexDomain; Path=/")
+                    ?: Cookie.parse(httpUrl, trimmed)
+            }
             if (parsed.isNotEmpty()) {
                 synchronized(store) {
-                    val bucket = store.getOrPut(httpUrl.host) { mutableListOf() }
+                    val bucket = store.getOrPut(apexDomain) { mutableListOf() }
                     parsed.forEach { cookie ->
                         bucket.removeAll { it.name == cookie.name && it.path == cookie.path }
                         bucket += cookie

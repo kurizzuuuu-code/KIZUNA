@@ -65,7 +65,9 @@ data class RemotePreviewInfo(
     val author: String? = null,
     val previewManga: Manga? = null,
     val loading: Boolean = true,
-    val error: Boolean = false
+    val error: Boolean = false,
+    val errorMessage: String? = null,
+    val webViewUrl: String? = null
 )
 
 data class SourceSearchResult(
@@ -1758,12 +1760,78 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         _globalSearch.value = GlobalSearchState()
     }
 
-    suspend fun fetchRemotePreview(sourceId: String, remote: RemoteManga): RemotePreviewInfo {
+    fun clearRemotePreviewCache() {
+        remotePreviewCache.clear()
+    }
+
+    /**
+     * Returns the exact User-Agent an installed extension uses for [targetUrl] so the in-app
+     * WebView generates Cloudflare cookies bound to the exact same User-Agent string.
+     */
+    fun userAgentForWebView(targetUrl: String): String? {
+        val targetHost = runCatching { java.net.URI(targetUrl).host?.lowercase()?.removePrefix("www.") }.getOrNull()
+        val activeExtId = _selectedExtensionSourceId.value
+        val activeHttp = activeExtId?.let { extensionManager.sourceById(it) as? eu.kanade.tachiyomi.source.online.HttpSource }
+        if (activeHttp != null) {
+            val activeHost = runCatching { java.net.URI(activeHttp.baseUrl).host?.lowercase()?.removePrefix("www.") }.getOrNull()
+            if (targetHost == null || activeHost == targetHost || targetHost.endsWith(".$activeHost")) {
+                activeHttp.headers["User-Agent"]?.takeIf { it.isNotBlank() }?.let { return it }
+            }
+        }
+        if (targetHost != null) {
+            extensionManager.allSources()
+                .filterIsInstance<eu.kanade.tachiyomi.source.online.HttpSource>()
+                .firstOrNull { src ->
+                    val h = runCatching { java.net.URI(src.baseUrl).host?.lowercase()?.removePrefix("www.") }.getOrNull()
+                    h != null && (targetHost == h || targetHost.endsWith(".$h"))
+                }
+                ?.headers
+                ?.get("User-Agent")
+                ?.takeIf { it.isNotBlank() }
+                ?.let { return it }
+        }
+        return null
+    }
+
+    fun sourceWebUrlFor(sourceId: String, remoteId: String? = null): String? {
+        return when {
+            sourceId == "mangadex" -> if (!remoteId.isNullOrBlank()) "https://mangadex.org/title/$remoteId" else "https://mangadex.org"
+            sourceId.startsWith("novel:") -> {
+                val ns = NovelSourceRegistry.byId(sourceId) ?: return null
+                if (!remoteId.isNullOrBlank() && remoteId.startsWith("http")) remoteId else ns.baseUrl
+            }
+            sourceId.startsWith("ext:") -> {
+                val sid = sourceId.removePrefix("ext:").toLongOrNull() ?: return null
+                val http = extensionManager.sourceById(sid) as? eu.kanade.tachiyomi.source.online.HttpSource ?: return null
+                if (!remoteId.isNullOrBlank()) {
+                    val smanga = extensionMangaMap[remoteId]?.second
+                        ?: SManga.create().apply { url = remoteId }
+                    runCatching { http.getMangaUrl(smanga) }.getOrNull()?.takeIf { it.startsWith("http") }
+                        ?: absoluteUrl(http.baseUrl, remoteId).takeIf { it.startsWith("http") }
+                        ?: http.baseUrl
+                } else {
+                    http.baseUrl
+                }
+            }
+            else -> null
+        }
+    }
+
+    suspend fun fetchRemotePreview(
+        sourceId: String,
+        remote: RemoteManga,
+        forceRefresh: Boolean = false
+    ): RemotePreviewInfo {
         val key = "$sourceId:${remote.id}"
-        remotePreviewCache[key]?.let { return it }
+        if (!forceRefresh) {
+            remotePreviewCache[key]?.let { cached ->
+                if (!cached.error && (cached.chapterCount ?: 0) > 0) return cached
+            }
+        }
+        val fallbackWebUrl = sourceWebUrlFor(sourceId, remote.id)
         val result = withContext(Dispatchers.IO) {
             runCatching {
-                kotlinx.coroutines.withTimeout(15_000L) {
+                kotlinx.coroutines.withTimeout(25_000L) {
                     if (sourceId == "mangadex") {
                         val chapters = api.chapters(remote.id)
                         val built = remote.toManga(chapters)
@@ -1776,11 +1844,16 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                             description = remote.description.takeIf { it.isNotBlank() },
                             author = remote.author.takeIf { it.isNotBlank() },
                             previewManga = built.copy(id = previewId),
-                            loading = false
+                            loading = false,
+                            webViewUrl = fallbackWebUrl
                         )
                     } else if (sourceId.startsWith("novel:")) {
                         val source = NovelSourceRegistry.byId(sourceId)
-                            ?: return@withTimeout RemotePreviewInfo(loading = false, error = true)
+                            ?: return@withTimeout RemotePreviewInfo(
+                                loading = false,
+                                error = true,
+                                errorMessage = "Novel source unavailable."
+                            )
                         val detail = source.fetchDetail(remote.id, remote)
                         val now = System.currentTimeMillis()
                         val chapters = detail.chapters.mapIndexed { idx, ch ->
@@ -1816,40 +1889,61 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                             description = detail.description.takeIf { it.isNotBlank() },
                             author = detail.author.takeIf { it.isNotBlank() },
                             previewManga = built,
-                            loading = false
+                            loading = false,
+                            webViewUrl = fallbackWebUrl
                         )
                     } else {
                         val sid = sourceId.removePrefix("ext:").toLongOrNull()
-                            ?: return@withTimeout RemotePreviewInfo(loading = false, error = true)
+                            ?: return@withTimeout RemotePreviewInfo(
+                                loading = false,
+                                error = true,
+                                errorMessage = "Source not found."
+                            )
                         val source = extensionManager.sourceById(sid)
-                            ?: return@withTimeout RemotePreviewInfo(loading = false, error = true)
-                        val smanga = extensionMangaMap[remote.id]?.second
-                            ?: SManga.create().apply { url = remote.id; title = remote.title }
+                            ?: return@withTimeout RemotePreviewInfo(
+                                loading = false,
+                                error = true,
+                                errorMessage = "Extension is not installed."
+                            )
+                        val smanga = extensionMangaMap[remote.id]?.second?.copy()
+                            ?: SManga.create().apply {
+                                url = remote.id
+                                title = remote.title
+                                thumbnail_url = remote.coverUrl
+                                author = remote.author
+                                description = remote.description
+                            }
                         val update = source.getMangaUpdate(
                             smanga,
                             emptyList(),
                             fetchDetails = remote.description.isBlank() || remote.author.isBlank(),
                             fetchChapters = true
                         )
-                        val built = extensionUpdateToManga(source, update.manga, update.chapters)
+                        val built = extensionUpdateToManga(source, update.manga, update.chapters, fallback = remote)
                         val previewId = "preview-ext-$sid-${remote.id.hashCode().toUInt()}"
                         RemotePreviewInfo(
                             chapterCount = built.chapters.size,
                             latestChapter = update.chapters.firstOrNull()?.name,
-                            description = update.manga.description?.takeIf { it.isNotBlank() }
-                                ?: remote.description.takeIf { it.isNotBlank() },
-                            author = update.manga.author?.takeIf { it.isNotBlank() }
-                                ?: remote.author.takeIf { it.isNotBlank() },
+                            description = built.description.takeIf { it.isNotBlank() },
+                            author = built.author.takeIf { it.isNotBlank() },
                             previewManga = built.copy(id = previewId),
-                            loading = false
+                            loading = false,
+                            webViewUrl = fallbackWebUrl
                         )
                     }
                 }
-            }.getOrElse {
-                RemotePreviewInfo(loading = false, error = true)
+            }.getOrElse { err ->
+                android.util.Log.w("KizunaExt", "fetchRemotePreview failed for $sourceId / ${remote.title}", err)
+                val cfUrl = (err as? eu.kanade.tachiyomi.network.interceptor.CloudflareBlockedException)?.url
+                RemotePreviewInfo(
+                    loading = false,
+                    error = true,
+                    errorMessage = friendlyError(err),
+                    webViewUrl = cfUrl ?: fallbackWebUrl
+                )
             }
         }
-        if (!result.error) {
+        if (!result.error && (result.chapterCount ?: 0) > 0) {
             remotePreviewCache[key] = result
         }
         return result
@@ -2494,12 +2588,16 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                         else -> {
                             val sid = sourceId.removePrefix("ext:").toLongOrNull() ?: return@runCatching false
                             val source = extensionManager.sourceById(sid) ?: return@runCatching false
-                            val smanga = extensionMangaMap[remote.id]?.second
-                                ?: SManga.create().apply { url = remote.id; title = remote.title }
+                            val smanga = extensionMangaMap[remote.id]?.second?.copy()
+                                ?: SManga.create().apply {
+                                    url = remote.id
+                                    title = remote.title
+                                    thumbnail_url = remote.coverUrl
+                                }
                             val update = withContext(Dispatchers.IO) {
                                 source.getMangaUpdate(smanga, emptyList(), true, true)
                             }
-                            repo.addManga(extensionUpdateToManga(source, update.manga, update.chapters))
+                            repo.addManga(extensionUpdateToManga(source, update.manga, update.chapters, fallback = remote))
                         }
                     }
                 }.getOrDefault(false)
@@ -2522,12 +2620,16 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val source = extensionManager.sourceById(sourceId)
                     ?: throw IllegalStateException("Source not installed.")
-                val smanga = extensionMangaMap[remote.id]?.second
-                    ?: SManga.create().apply { url = remote.id; title = remote.title }
+                val smanga = extensionMangaMap[remote.id]?.second?.copy()
+                    ?: SManga.create().apply {
+                        url = remote.id
+                        title = remote.title
+                        thumbnail_url = remote.coverUrl
+                    }
                 val update = withContext(Dispatchers.IO) {
                     source.getMangaUpdate(smanga, emptyList(), true, true)
                 }
-                val manga = extensionUpdateToManga(source, update.manga, update.chapters)
+                val manga = extensionUpdateToManga(source, update.manga, update.chapters, fallback = remote)
                 val added = repo.addManga(manga)
                 if (added) {
                     _message.emit("Added “${manga.title}” · ${manga.chapters.size} chapters")
@@ -2544,12 +2646,17 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun extensionUpdateToManga(source: Source, smanga: SManga, schapters: List<eu.kanade.tachiyomi.source.model.SChapter>): Manga {
+    private fun extensionUpdateToManga(
+        source: Source,
+        smanga: SManga,
+        schapters: List<eu.kanade.tachiyomi.source.model.SChapter>,
+        fallback: RemoteManga? = null
+    ): Manga {
         val now = System.currentTimeMillis()
         val httpSource = source as? eu.kanade.tachiyomi.source.online.HttpSource
         val resolvedCover = smanga.thumbnail_url?.takeIf { it.isNotBlank() }?.let {
             absoluteUrl(httpSource?.baseUrl.orEmpty(), it)
-        } ?: ""
+        }?.takeIf { it.isNotBlank() } ?: fallback?.coverUrl.orEmpty()
         if (resolvedCover.isNotBlank()) {
             httpSource?.headers?.let { headers ->
                 ImageHeaders.register(resolvedCover, headers)
@@ -2558,24 +2665,25 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         val chapters = schapters.map { sch ->
             Chapter(
                 id = "ext-${source.id}-${sch.url.hashCode().toUInt()}",
-                title = sch.name,
+                title = sch.name.ifBlank { "Chapter" },
                 number = chapterNumberFor(sch, ""),
                 pages = emptyList(),
                 pageCountHint = 0,
                 remoteId = sch.url,
-                addedAt = normalizeDate(sch.date_upload)
+                addedAt = normalizeDate(sch.date_upload),
+                scanlator = sch.scanlator.orEmpty()
             )
         }.distinctBy { it.id }
         return Manga(
             id = java.util.UUID.randomUUID().toString(),
-            title = smanga.title,
-            author = smanga.author ?: "",
-            description = smanga.description ?: "",
+            title = smanga.title.ifBlank { fallback?.title.orEmpty().ifBlank { "Untitled" } },
+            author = smanga.author?.takeIf { it.isNotBlank() } ?: fallback?.author.orEmpty(),
+            description = smanga.description?.takeIf { it.isNotBlank() } ?: fallback?.description.orEmpty(),
             cover = resolvedCover,
             source = "ext:${source.id}",
-            remoteId = smanga.url,
+            remoteId = smanga.url.ifBlank { fallback?.id.orEmpty() },
             status = statusString(smanga.status),
-            tags = smanga.getGenres() ?: emptyList(),
+            tags = smanga.getGenres()?.takeIf { it.isNotEmpty() } ?: fallback?.tags.orEmpty(),
             chapters = chapters,
             addedAt = now,
             latestAt = chapters.maxOfOrNull { it.addedAt } ?: now
@@ -3276,6 +3384,12 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     fun friendlyError(t: Throwable): String {
         val msg = t.message.orEmpty()
         return when {
+            t is eu.kanade.tachiyomi.network.interceptor.CloudflareBlockedException ->
+                t.message ?: "Cloudflare check required. Tap WebView to verify, then retry."
+            t is eu.kanade.tachiyomi.network.HttpException && (t.code == 403 || t.code == 503) ->
+                "Blocked by site protection (HTTP ${t.code}). Tap WebView to verify, then retry."
+            t is eu.kanade.tachiyomi.network.HttpException && t.code == 429 ->
+                "Rate-limited by this source (HTTP 429). Wait a few seconds and retry."
             msg.contains("browser check", ignoreCase = true) ->
                 "MangaDex is checking this network for bots. Try again in a few minutes."
             t is UnknownHostException || msg.contains("Unable to resolve host", ignoreCase = true) ->

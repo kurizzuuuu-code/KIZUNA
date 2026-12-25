@@ -138,9 +138,13 @@ data class Settings(
     val readerTapZones: Boolean = true,
     val readerDoubleTapZoom: Boolean = true,
     val readerCropBorders: Boolean = false,
+    val readerDoublePage: Boolean = true,            // auto side-by-side spreads in landscape / tablets
+    val readerWarmTint: Float = 0f,                  // 0f..0.7f warm night blue-light filter overlay
     val readerBrightness: Float = 1f,
     val readerPreload: Int = 3,
     val readerAutoNextChapter: Boolean = true,
+    val ttsSpeed: Float = 1.0f,                      // 0.6x..2.0x offline novel TTS speed
+    val ttsPitch: Float = 1.0f,                      // 0.7x..1.4x offline novel TTS pitch
     val novelFontSize: Int = 18,
     val novelFontFamily: String = "serif",
     val novelLineHeight: Float = 1.65f,

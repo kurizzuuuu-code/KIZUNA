@@ -3,6 +3,7 @@ package com.kurizu.kizuna.ui.screens
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.res.Configuration
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -83,6 +84,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -97,6 +99,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.kurizu.kizuna.KizunaViewModel
+import com.kurizu.kizuna.data.AutoCropBordersTransformation
 import com.kurizu.kizuna.data.Bookmark
 import com.kurizu.kizuna.data.Chapter
 import com.kurizu.kizuna.data.Manga
@@ -381,11 +384,28 @@ private fun ReaderBody(
         }
         return
     }
+    val vertical = settings.readerMode == "vertical"
+    val configuration = LocalConfiguration.current
+    val isLandscapeOrTablet = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+        configuration.screenWidthDp >= 600
+    val doublePageActive = !vertical && settings.readerDoublePage && isLandscapeOrTablet && firstChapterPages.size > 1
+    val spreads = remember(firstChapterPages.size, doublePageActive) {
+        if (doublePageActive) {
+            firstChapterPages.indices.chunked(2).map { it[0] to it.getOrNull(1) }
+        } else {
+            firstChapterPages.indices.map { it to null }
+        }
+    }
     val initialChapterIndex = readingChapters.indexOfFirst { it.id == chapter.id }
     val nextChapterInPaged = if (initialChapterIndex >= 0) readingChapters.getOrNull(initialChapterIndex + 1) else null
     val hasNextInPaged = nextChapterInPaged != null
-    val pagerTotalCount = if (hasNextInPaged) firstChapterPages.size + 1 else firstChapterPages.size
-    val pagerState = rememberPagerState(initialPage = startPage) { pagerTotalCount }
+    val pagerTotalCount = if (hasNextInPaged) spreads.size + 1 else spreads.size
+    val initialPagerSlot = if (doublePageActive) {
+        (startPage / 2).coerceIn(0, (spreads.lastIndex).coerceAtLeast(0))
+    } else {
+        startPage.coerceIn(0, (spreads.lastIndex).coerceAtLeast(0))
+    }
+    val pagerState = rememberPagerState(initialPage = initialPagerSlot) { pagerTotalCount }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = startPage)
     val scope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
@@ -394,19 +414,17 @@ private fun ReaderBody(
     var verticalScale by remember { mutableFloatStateOf(1f) }
     var verticalOffsetX by remember { mutableFloatStateOf(0f) }
 
-    val vertical = settings.readerMode == "vertical"
-
-    // In horizontal (paged) mode, swiping past the last page automatically opens the next chapter.
+    // In horizontal (paged) mode, swiping past the last page/spread automatically opens the next chapter.
     var pagedAdvanceTriggered by remember(chapter.id) { mutableStateOf(false) }
-    LaunchedEffect(vertical, pagerState.currentPage, firstChapterPages.size, nextChapterInPaged?.id) {
-        if (!vertical && hasNextInPaged && pagerState.currentPage >= firstChapterPages.size && !pagedAdvanceTriggered) {
+    LaunchedEffect(vertical, pagerState.currentPage, spreads.size, nextChapterInPaged?.id) {
+        if (!vertical && hasNextInPaged && pagerState.currentPage >= spreads.size && !pagedAdvanceTriggered) {
             pagedAdvanceTriggered = true
             onProgress(chapter.id, firstChapterPages.lastIndex, firstChapterPages.size, true)
             nextChapterInPaged?.let { next -> onOpenReader(manga.id, next.id) }
         }
     }
 
-    val activePosition by remember(vertical, verticalItems, firstChapterPages.size, chapter) {
+    val activePosition by remember(vertical, verticalItems, firstChapterPages.size, spreads, chapter) {
         derivedStateOf {
             if (vertical) {
                 val idx = listState.firstVisibleItemIndex.coerceIn(0, (verticalItems.size - 1).coerceAtLeast(0))
@@ -419,7 +437,10 @@ private fun ReaderBody(
                     null -> Triple(chapter, 0, firstChapterPages.size)
                 }
             } else {
-                Triple(chapter, pagerState.currentPage.coerceIn(0, firstChapterPages.lastIndex), firstChapterPages.size)
+                val slot = pagerState.currentPage.coerceIn(0, (spreads.lastIndex).coerceAtLeast(0))
+                val pair = spreads.getOrNull(slot)
+                val pageIdx = (pair?.second ?: pair?.first ?: slot).coerceIn(0, firstChapterPages.lastIndex)
+                Triple(chapter, pageIdx, firstChapterPages.size)
             }
         }
     }
@@ -543,7 +564,12 @@ private fun ReaderBody(
                 }
                 if (itemIdx >= 0) listState.animateScrollToItem(itemIdx)
             } else {
-                pagerState.animateScrollToPage(target)
+                val slot = if (doublePageActive) {
+                    (target / 2).coerceIn(0, (spreads.lastIndex).coerceAtLeast(0))
+                } else {
+                    target
+                }
+                pagerState.animateScrollToPage(slot)
             }
         }
     }
@@ -562,13 +588,25 @@ private fun ReaderBody(
                 onProgress(activeChapter.id, activePageCount - 1, activePageCount, true)
                 onOpenReader(manga.id, nextAfterActive.id)
             }
+        } else if (!vertical && doublePageActive) {
+            scope.launch {
+                val nextSlot = (pagerState.currentPage + 1).coerceAtMost((spreads.lastIndex).coerceAtLeast(0))
+                pagerState.animateScrollToPage(nextSlot)
+            }
         } else {
             goTo(currentPage + 1)
         }
     }
 
     fun previousPage() {
-        goTo(currentPage - 1)
+        if (!vertical && doublePageActive) {
+            scope.launch {
+                val prevSlot = (pagerState.currentPage - 1).coerceAtLeast(0)
+                pagerState.animateScrollToPage(prevSlot)
+            }
+        } else {
+            goTo(currentPage - 1)
+        }
     }
 
     Box(
@@ -658,7 +696,8 @@ private fun ReaderBody(
                                     src = item.src,
                                     fallbackSrc = item.fallbackSrc,
                                     filter = settings.readerColorFilter,
-                                    contentScale = if (settings.readerCropBorders) ContentScale.Crop else ContentScale.FillWidth,
+                                    cropBorders = settings.readerCropBorders,
+                                    contentScale = ContentScale.FillWidth,
                                     doubleTapZoom = settings.readerDoubleTapZoom,
                                     onDoubleTap = {
                                         if (verticalScale > 1.05f) {
@@ -716,7 +755,7 @@ private fun ReaderBody(
                 pageSpacing = settings.readerPageGap.dp,
                 modifier = Modifier.fillMaxSize()
             ) { index ->
-                if (index >= firstChapterPages.size) {
+                if (index >= spreads.size) {
                     Box(
                         Modifier
                             .fillMaxSize()
@@ -735,23 +774,79 @@ private fun ReaderBody(
                         }
                     }
                 } else {
-                    ZoomablePage(
-                        src = firstChapterPages[index],
-                        fallbackSrc = pages.getOrNull(index) ?: firstChapterPages[index],
-                        filter = settings.readerColorFilter,
-                        contentScale = if (settings.readerCropBorders) ContentScale.Crop else ContentScale.Fit,
-                        doubleTapZoom = settings.readerDoubleTapZoom,
-                        tapZones = settings.readerTapZones,
-                        onTapLeft = {
-                            if (settings.readingDirection == "rtl") nextPage() else previousPage()
-                        },
-                        onTapRight = {
-                            if (settings.readingDirection == "rtl") previousPage() else nextPage()
-                        },
-                        onTapCenter = { chrome = !chrome }
-                    )
+                    val (firstIdx, secondIdx) = spreads[index]
+                    if (secondIdx != null) {
+                        // Landscape / tablet side-by-side double-page spread (respects RTL manga order)
+                        val leftIdx = if (settings.readingDirection == "rtl") secondIdx else firstIdx
+                        val rightIdx = if (settings.readingDirection == "rtl") firstIdx else secondIdx
+                        Row(
+                            Modifier
+                                .fillMaxSize()
+                                .background(background),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(Modifier.weight(1f).fillMaxSize()) {
+                                ZoomablePage(
+                                    src = firstChapterPages[leftIdx],
+                                    fallbackSrc = pages.getOrNull(leftIdx) ?: firstChapterPages[leftIdx],
+                                    filter = settings.readerColorFilter,
+                                    cropBorders = settings.readerCropBorders,
+                                    contentScale = ContentScale.Fit,
+                                    doubleTapZoom = settings.readerDoubleTapZoom,
+                                    tapZones = settings.readerTapZones,
+                                    onTapLeft = {
+                                        if (settings.readingDirection == "rtl") nextPage() else previousPage()
+                                    },
+                                    onTapRight = { chrome = !chrome },
+                                    onTapCenter = { chrome = !chrome }
+                                )
+                            }
+                            Box(Modifier.weight(1f).fillMaxSize()) {
+                                ZoomablePage(
+                                    src = firstChapterPages[rightIdx],
+                                    fallbackSrc = pages.getOrNull(rightIdx) ?: firstChapterPages[rightIdx],
+                                    filter = settings.readerColorFilter,
+                                    cropBorders = settings.readerCropBorders,
+                                    contentScale = ContentScale.Fit,
+                                    doubleTapZoom = settings.readerDoubleTapZoom,
+                                    tapZones = settings.readerTapZones,
+                                    onTapLeft = { chrome = !chrome },
+                                    onTapRight = {
+                                        if (settings.readingDirection == "rtl") previousPage() else nextPage()
+                                    },
+                                    onTapCenter = { chrome = !chrome }
+                                )
+                            }
+                        }
+                    } else {
+                        ZoomablePage(
+                            src = firstChapterPages[firstIdx],
+                            fallbackSrc = pages.getOrNull(firstIdx) ?: firstChapterPages[firstIdx],
+                            filter = settings.readerColorFilter,
+                            cropBorders = settings.readerCropBorders,
+                            contentScale = ContentScale.Fit,
+                            doubleTapZoom = settings.readerDoubleTapZoom,
+                            tapZones = settings.readerTapZones,
+                            onTapLeft = {
+                                if (settings.readingDirection == "rtl") nextPage() else previousPage()
+                            },
+                            onTapRight = {
+                                if (settings.readingDirection == "rtl") previousPage() else nextPage()
+                            },
+                            onTapCenter = { chrome = !chrome }
+                        )
+                    }
                 }
             }
+        }
+
+        if (settings.readerWarmTint > 0.01f) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFFFF9838).copy(alpha = settings.readerWarmTint.coerceIn(0f, 0.7f) * 0.45f))
+            )
         }
 
         if (settings.readerBrightness < 0.99f) {
@@ -1022,6 +1117,7 @@ private fun ZoomablePage(
     src: String,
     fallbackSrc: String,
     filter: String,
+    cropBorders: Boolean = false,
     contentScale: ContentScale,
     doubleTapZoom: Boolean,
     tapZones: Boolean,
@@ -1097,7 +1193,7 @@ private fun ZoomablePage(
             contentAlignment = Alignment.Center
         ) {
             val activeSrc = if (attempt > 0) fallbackSrc else src
-            val pageRequest = remember(activeSrc, attempt) {
+            val pageRequest = remember(activeSrc, attempt, cropBorders) {
                 val data: Any = when {
                     activeSrc.startsWith("asset:") -> "file:///android_asset/" + activeSrc.removePrefix("asset:")
                     activeSrc.startsWith("http") -> activeSrc
@@ -1111,6 +1207,9 @@ private fun ZoomablePage(
                     .allowHardware(false)
                     .crossfade(false)
                     .apply {
+                        if (cropBorders) {
+                            transformations(AutoCropBordersTransformation())
+                        }
                         if (attempt > 0 && activeSrc.startsWith("http")) {
                             memoryCacheKey("$activeSrc#retry$attempt")
                             diskCacheKey("$activeSrc#retry$attempt")
@@ -1157,6 +1256,7 @@ private fun VerticalPage(
     src: String,
     fallbackSrc: String,
     filter: String,
+    cropBorders: Boolean = false,
     contentScale: ContentScale,
     doubleTapZoom: Boolean = true,
     onDoubleTap: () -> Unit = {},
@@ -1169,7 +1269,7 @@ private fun VerticalPage(
     var aspectRatio by remember(fallbackSrc) { mutableStateOf<Float?>(null) }
 
     val activeSrc = if (attempt > 0) fallbackSrc else src
-    val request = remember(activeSrc, attempt) {
+    val request = remember(activeSrc, attempt, cropBorders) {
         val data: Any = when {
             activeSrc.startsWith("asset:") -> "file:///android_asset/" + activeSrc.removePrefix("asset:")
             activeSrc.startsWith("http") -> activeSrc
@@ -1183,6 +1283,9 @@ private fun VerticalPage(
             .allowHardware(false)
             .crossfade(false)
             .apply {
+                if (cropBorders) {
+                    transformations(AutoCropBordersTransformation())
+                }
                 if (attempt > 0 && activeSrc.startsWith("http")) {
                     memoryCacheKey("$activeSrc#retry$attempt")
                     diskCacheKey("$activeSrc#retry$attempt")
@@ -1272,6 +1375,16 @@ private fun PageRetry(onRetry: () -> Unit) {
 }
 
 private fun readerColorFilter(mode: String): ColorFilter? = when (mode) {
+    "warm" -> ColorFilter.colorMatrix(
+        ColorMatrix(
+            floatArrayOf(
+                1.00f, 0f, 0f, 0f, 12f,
+                0f, 0.91f, 0f, 0f, 0f,
+                0f, 0f, 0.76f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    )
     "grayscale" -> ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
     "sepia" -> ColorFilter.colorMatrix(
         ColorMatrix(

@@ -12,11 +12,48 @@ import kotlinx.coroutines.Dispatchers
 import okhttp3.ConnectionPool
 import okhttp3.CookieJar
 import okhttp3.Dispatcher
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.GzipSource
+import okio.buffer
 import java.util.concurrent.TimeUnit
 
 class NetworkHelper(val context: Context) {
     val cookieJar: CookieJar = MemoryCookieJar()
+
+    /**
+     * Some extensions manually add `Accept-Encoding: gzip, deflate, br` to requests.
+     * When `Accept-Encoding` is set manually, OkHttp's BridgeInterceptor skips automatic
+     * decompression and returns raw compressed bytes (breaking HTML/JSON parsers with empty results).
+     * Removing manual `Accept-Encoding` lets OkHttp negotiate gzip and transparently decompress,
+     * and we also transparently gunzip if a server still replies with `Content-Encoding: gzip`.
+     */
+    private val compressionSanitizer = Interceptor { chain ->
+        val orig = chain.request()
+        val cleaned = if (orig.header("Accept-Encoding") != null) {
+            orig.newBuilder().removeHeader("Accept-Encoding").build()
+        } else {
+            orig
+        }
+        val response = chain.proceed(cleaned)
+        val encoding = response.header("Content-Encoding")?.trim()?.lowercase()
+        val body = response.body
+        if (encoding == "gzip" && body != null) {
+            val unzipped = GzipSource(body.source()).buffer()
+            val strippedHeaders = response.headers.newBuilder()
+                .removeAll("Content-Encoding")
+                .removeAll("Content-Length")
+                .build()
+            response.newBuilder()
+                .headers(strippedHeaders)
+                .body(unzipped.asResponseBody(body.contentType(), -1L))
+                .build()
+        } else {
+            response
+        }
+    }
 
     val client: OkHttpClient by lazy {
         val dispatcher = Dispatcher().apply {
@@ -31,6 +68,7 @@ class NetworkHelper(val context: Context) {
             .readTimeout(25, TimeUnit.SECONDS)
             .callTimeout(90, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
+            .addInterceptor(compressionSanitizer)
             .addInterceptor(CloudflareInterceptor(context, cookieJar, CoroutineScope(Dispatchers.Default), ::defaultUserAgentProvider))
             .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider))
             .addInterceptor(UncaughtExceptionInterceptor())

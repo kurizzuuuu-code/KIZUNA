@@ -64,6 +64,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -214,7 +215,7 @@ private fun SourcesTab(
     val installedExts by vm.installedExtensions.collectAsStateWithLifecycle()
 
     if (activeSourceId == null) {
-        SourceList(vm, state, installedExts, onOpenManga, onOpenReader)
+        SourceList(vm, state, installedExts, onOpenManga, onOpenReader, onOpenWebView)
     } else {
         SourceBrowser(vm, onOpenManga, onOpenReader, activeSourceId, state, installedExts, onOpenWebView)
     }
@@ -226,7 +227,8 @@ private fun SourceList(
     state: PersistedState,
     installedExts: List<ExtensionManager.InstalledExtension>,
     onOpenManga: (String) -> Unit,
-    onOpenReader: (String, String) -> Unit
+    onOpenReader: (String, String) -> Unit,
+    onOpenWebView: (String, String) -> Unit
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var mediaFilter by rememberSaveable { mutableStateOf("all") } // "all" | "manga" | "novels"
@@ -822,6 +824,7 @@ private fun SourceList(
             vm = vm,
             onDismiss = { selectedGlobal = null },
             onOpenReader = onOpenReader,
+            onOpenWebView = onOpenWebView,
             onAdd = {
                 selectedGlobal = null
                 when {
@@ -1443,6 +1446,7 @@ private fun SourceBrowser(
             vm = vm,
             onDismiss = { selected = null },
             onOpenReader = onOpenReader,
+            onOpenWebView = onOpenWebView,
             onAdd = {
                 val target = item
                 selected = null
@@ -2164,13 +2168,16 @@ private fun RemoteDetailDialog(
     vm: KizunaViewModel,
     onDismiss: () -> Unit,
     onOpenReader: (String, String) -> Unit = { _, _ -> },
+    onOpenWebView: (String, String) -> Unit = { _, _ -> },
     onAdd: () -> Unit
 ) {
     val palette = LocalKizunaPalette.current
     var preview by remember(sourceId, item.id) { mutableStateOf(RemotePreviewInfo(loading = true)) }
+    var retryTick by remember(sourceId, item.id) { mutableIntStateOf(0) }
     var newestFirst by remember(sourceId, item.id) { mutableStateOf(false) }
-    LaunchedEffect(sourceId, item.id) {
-        preview = vm.fetchRemotePreview(sourceId, item)
+    LaunchedEffect(sourceId, item.id, retryTick) {
+        preview = RemotePreviewInfo(loading = true)
+        preview = vm.fetchRemotePreview(sourceId, item, forceRefresh = retryTick > 0)
     }
     val displayAuthor = preview.author ?: item.author
     val displayDesc = preview.description ?: item.description
@@ -2364,13 +2371,33 @@ private fun RemoteDetailDialog(
                             }
                         }
                         previewChapters.isEmpty() -> {
-                            Text(
-                                "No chapters found on this source yet.",
-                                fontFamily = QuicksandFamily,
-                                fontSize = 12.sp,
-                                color = palette.cardTextSoft,
-                                modifier = Modifier.padding(vertical = 8.dp)
-                            )
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    preview.errorMessage
+                                        ?: "No chapters returned by $badge yet. Try Retry or verify in WebView.",
+                                    fontFamily = QuicksandFamily,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    color = if (preview.error) PinkHot else palette.cardTextSoft
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PixelButton("retry", icon = Icons.Default.Refresh, accent = LocalAccent.current) {
+                                        retryTick++
+                                    }
+                                    val wvUrl = preview.webViewUrl ?: vm.sourceWebUrlFor(sourceId, item.id)
+                                    if (!wvUrl.isNullOrBlank()) {
+                                        PixelButton("webview", icon = Icons.Default.Language, accent = Mist) {
+                                            onDismiss()
+                                            onOpenWebView(wvUrl, badge)
+                                        }
+                                    }
+                                }
+                            }
                         }
                         else -> {
                             LazyColumn(

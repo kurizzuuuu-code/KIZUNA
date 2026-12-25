@@ -46,6 +46,7 @@ import eu.kanade.tachiyomi.network.MemoryCookieJar
 fun WebViewScreen(
     url: String,
     title: String,
+    userAgent: String? = null,
     onBack: () -> Unit
 ) {
     var currentUrl by remember(url) { mutableStateOf(url) }
@@ -54,7 +55,11 @@ fun WebViewScreen(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     fun syncCookies(targetUrl: String) {
-        (ExtensionHost.network.cookieJar as? MemoryCookieJar)?.syncFromWebView(targetUrl)
+        val jar = ExtensionHost.network.cookieJar as? MemoryCookieJar ?: return
+        jar.syncFromWebView(targetUrl)
+        if (targetUrl != url && url.isNotBlank()) {
+            jar.syncFromWebView(url)
+        }
     }
 
     DisposableEffect(Unit) {
@@ -119,7 +124,8 @@ fun WebViewScreen(
                     val cm = CookieManager.getInstance()
                     cm.setAcceptCookie(true)
                     cm.setAcceptThirdPartyCookies(this, true)
-                    settings.userAgentString = ExtensionHost.network.defaultUserAgentProvider()
+                    settings.userAgentString = userAgent?.takeIf { it.isNotBlank() }
+                        ?: ExtensionHost.network.defaultUserAgentProvider()
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.databaseEnabled = true

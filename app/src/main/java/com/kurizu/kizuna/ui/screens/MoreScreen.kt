@@ -884,10 +884,23 @@ fun MoreScreen(
                         "none" to "none",
                         "grayscale" to "grayscale",
                         "sepia" to "sepia",
-                        "invert" to "invert"
+                        "invert" to "invert",
+                        "warm" to "warm night"
                     ),
                     selected = settings.readerColorFilter,
                     onSelect = { value -> vm.updateSettings { it.copy(readerColorFilter = value) } }
+                )
+                Spacer(Modifier.height(14.dp))
+                SettingLabel("warm blue-light filter · ${(settings.readerWarmTint * 100).toInt()}%")
+                Slider(
+                    value = settings.readerWarmTint.coerceIn(0f, 0.7f),
+                    onValueChange = { value -> vm.updateSettings { it.copy(readerWarmTint = value) } },
+                    valueRange = 0f..0.7f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = LocalAccent.current,
+                        activeTrackColor = LocalAccent.current,
+                        inactiveTrackColor = Lilac.copy(alpha = 0.35f)
+                    )
                 )
                 Spacer(Modifier.height(14.dp))
                 SettingLabel("page gap · ${settings.readerPageGap}dp")
@@ -944,10 +957,15 @@ fun MoreScreen(
                     checked = settings.readerVolumeKeys
                 ) { vm.updateSettings { it.copy(readerVolumeKeys = !it.readerVolumeKeys) } }
                 SettingToggle(
-                    title = "crop borders",
-                    subtitle = "fill the screen with the page image",
+                    title = "auto-crop borders",
+                    subtitle = "smartly trims white or black scan margins without cutting artwork",
                     checked = settings.readerCropBorders
                 ) { vm.updateSettings { it.copy(readerCropBorders = !it.readerCropBorders) } }
+                SettingToggle(
+                    title = "double-page spread (landscape)",
+                    subtitle = "shows two manga pages side-by-side when rotated or on tablets",
+                    checked = settings.readerDoublePage
+                ) { vm.updateSettings { it.copy(readerDoublePage = !it.readerDoublePage) } }
                 Spacer(Modifier.height(8.dp))
                 SettingLabel("preload pages")
                 ChipRow(
