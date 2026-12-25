@@ -517,6 +517,14 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun restoreBuiltInCategory(kind: String, onCreated: (com.kurizu.kizuna.data.Category) -> Unit = {}) {
+        viewModelScope.launch {
+            val category = repo.restoreBuiltInCategory(kind)
+            onCreated(category)
+            _message.emit("Restored “${category.name}” category ♡")
+        }
+    }
+
     fun setMangasCategories(
         mangaIds: Set<String>,
         addCategoryIds: Set<String>,
@@ -697,7 +705,11 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun addRemote(remote: RemoteManga, onAdded: (String) -> Unit = {}) {
+    fun addRemote(
+        remote: RemoteManga,
+        categoryIds: List<String> = emptyList(),
+        onAdded: (String) -> Unit = {}
+    ) {
         viewModelScope.launch {
             _busy.value = "wiring up “${remote.title}”..."
             try {
@@ -706,7 +718,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     _message.emit("No readable chapters found for that one.")
                     return@launch
                 }
-                val manga = remote.toManga(chapters)
+                val manga = remote.toManga(chapters).copy(categoryIds = categoryIds.distinct())
                 val added = repo.addManga(manga)
                 if (added) {
                     _message.emit("Added “${manga.title}” · ${chapters.size} chapters")
@@ -2257,7 +2269,12 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun addNovelManga(sourceId: String, remote: RemoteManga, onAdded: (String) -> Unit = {}) {
+    fun addNovelManga(
+        sourceId: String,
+        remote: RemoteManga,
+        categoryIds: List<String> = emptyList(),
+        onAdded: (String) -> Unit = {}
+    ) {
         viewModelScope.launch {
             _busy.value = "wiring up “${remote.title}”..."
             try {
@@ -2292,7 +2309,8 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     tags = detail.tags,
                     chapters = chapters,
                     addedAt = now,
-                    latestAt = now
+                    latestAt = now,
+                    categoryIds = categoryIds.distinct()
                 )
                 val added = repo.addManga(novel)
                 if (added) {
@@ -2538,8 +2556,12 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun addMultipleRemote(targets: List<Pair<String, RemoteManga>>) {
+    fun addMultipleRemote(
+        targets: List<Pair<String, RemoteManga>>,
+        categoryIds: List<String> = emptyList()
+    ) {
         if (targets.isEmpty()) return
+        val cleanCats = categoryIds.distinct()
         viewModelScope.launch {
             var addedCount = 0
             var skippedCount = 0
@@ -2549,7 +2571,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     when {
                         sourceId == "mangadex" -> {
                             val chapters = api.chapters(remote.id)
-                            repo.addManga(remote.toManga(chapters))
+                            repo.addManga(remote.toManga(chapters).copy(categoryIds = cleanCats))
                         }
                         sourceId.startsWith("novel:") -> {
                             val source = NovelSourceRegistry.byId(sourceId) ?: return@runCatching false
@@ -2581,7 +2603,8 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                                     tags = detail.tags.ifEmpty { remote.tags },
                                     chapters = chapters,
                                     addedAt = now,
-                                    latestAt = now
+                                    latestAt = now,
+                                    categoryIds = cleanCats
                                 )
                             )
                         }
@@ -2597,7 +2620,10 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                             val update = withContext(Dispatchers.IO) {
                                 source.getMangaUpdate(smanga, emptyList(), true, true)
                             }
-                            repo.addManga(extensionUpdateToManga(source, update.manga, update.chapters, fallback = remote))
+                            repo.addManga(
+                                extensionUpdateToManga(source, update.manga, update.chapters, fallback = remote)
+                                    .copy(categoryIds = cleanCats)
+                            )
                         }
                     }
                 }.getOrDefault(false)
@@ -2614,7 +2640,12 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun addExtensionManga(sourceId: Long, remote: RemoteManga, onAdded: (String) -> Unit = {}) {
+    fun addExtensionManga(
+        sourceId: Long,
+        remote: RemoteManga,
+        categoryIds: List<String> = emptyList(),
+        onAdded: (String) -> Unit = {}
+    ) {
         viewModelScope.launch {
             _busy.value = "wiring up “${remote.title}”..."
             try {
@@ -2630,6 +2661,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     source.getMangaUpdate(smanga, emptyList(), true, true)
                 }
                 val manga = extensionUpdateToManga(source, update.manga, update.chapters, fallback = remote)
+                    .copy(categoryIds = categoryIds.distinct())
                 val added = repo.addManga(manga)
                 if (added) {
                     _message.emit("Added “${manga.title}” · ${manga.chapters.size} chapters")

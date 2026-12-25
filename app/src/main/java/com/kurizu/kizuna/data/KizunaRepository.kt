@@ -58,6 +58,32 @@ class KizunaRepository(private val context: Context) {
             next = next.copy(version = 2)
             changed = true
         }
+        if (next.version < 3) {
+            var cats = next.categories.toMutableList()
+            val existingMangaCat = cats.firstOrNull { it.name.equals("Manga", ignoreCase = true) }
+            val existingNovelCat = cats.firstOrNull {
+                it.name.equals("Novels", ignoreCase = true) || it.name.equals("Novel", ignoreCase = true)
+            }
+            val mangaCatId = existingMangaCat?.id ?: CAT_MANGA_ID
+            val novelCatId = existingNovelCat?.id ?: CAT_NOVELS_ID
+            val prepended = mutableListOf<Category>()
+            if (existingMangaCat == null) prepended += Category(id = CAT_MANGA_ID, name = "Manga", order = 0)
+            if (existingNovelCat == null) prepended += Category(id = CAT_NOVELS_ID, name = "Novels", order = 1)
+            if (prepended.isNotEmpty()) {
+                cats = (prepended + cats).mapIndexed { index, cat -> cat.copy(order = index) }.toMutableList()
+            }
+            val taggedLibrary = next.library.map { manga ->
+                val targetCat = if (manga.isNovel) novelCatId else mangaCatId
+                if (targetCat in manga.categoryIds) manga
+                else manga.copy(categoryIds = (manga.categoryIds + targetCat).distinct())
+            }
+            next = next.copy(
+                categories = cats,
+                library = taggedLibrary,
+                version = 3
+            )
+            changed = true
+        }
         if (!next.seeded) {
             next = next.copy(seeded = true)
             changed = true
@@ -162,8 +188,10 @@ class KizunaRepository(private val context: Context) {
     }
 
     private fun defaultCategories(): List<Category> = listOf(
-        Category(id = "cat-reading", name = "Reading", order = 0),
-        Category(id = "cat-favorites", name = "Favorites", order = 1)
+        Category(id = CAT_MANGA_ID, name = "Manga", order = 0),
+        Category(id = CAT_NOVELS_ID, name = "Novels", order = 1),
+        Category(id = "cat-reading", name = "Reading", order = 2),
+        Category(id = "cat-favorites", name = "Favorites", order = 3)
     )
 
     private fun persistNow(value: PersistedState) {
@@ -515,13 +543,52 @@ class KizunaRepository(private val context: Context) {
     suspend fun addCategory(name: String): Category? {
         val trimmed = name.trim().take(60)
         if (trimmed.isBlank()) return null
+        val existing = _state.value.categories.firstOrNull { it.name.equals(trimmed, ignoreCase = true) }
+        if (existing != null) return existing
         val category = Category(
-            id = "cat-${UUID.randomUUID().toString().take(8)}",
+            id = when {
+                trimmed.equals("Manga", ignoreCase = true) -> CAT_MANGA_ID
+                trimmed.equals("Novels", ignoreCase = true) -> CAT_NOVELS_ID
+                else -> "cat-${UUID.randomUUID().toString().take(8)}"
+            },
             name = trimmed,
             order = _state.value.categories.size
         )
         update { it.copy(categories = it.categories + category) }
         return category
+    }
+
+    /**
+     * Restores the built-in "Manga" or "Novels" category after the user deleted it,
+     * and automatically assigns existing manga or novels to it.
+     */
+    suspend fun restoreBuiltInCategory(kind: String): Category {
+        val isNovels = kind.equals("novels", ignoreCase = true) || kind.equals("novel", ignoreCase = true)
+        val targetId = if (isNovels) CAT_NOVELS_ID else CAT_MANGA_ID
+        val targetName = if (isNovels) "Novels" else "Manga"
+        var result: Category? = null
+        update { current ->
+            val existing = current.categories.firstOrNull {
+                it.id == targetId || it.name.equals(targetName, ignoreCase = true)
+            }
+            val cat = existing ?: Category(
+                id = targetId,
+                name = targetName,
+                order = current.categories.size
+            )
+            result = cat
+            val updatedCats = if (existing != null) current.categories else current.categories + cat
+            val updatedLib = current.library.map { manga ->
+                val matches = if (isNovels) manga.isNovel else !manga.isNovel
+                if (matches && cat.id !in manga.categoryIds) {
+                    manga.copy(categoryIds = manga.categoryIds + cat.id)
+                } else {
+                    manga
+                }
+            }
+            current.copy(categories = updatedCats, library = updatedLib)
+        }
+        return result ?: Category(id = targetId, name = targetName, order = 0)
     }
 
     suspend fun renameCategory(categoryId: String, name: String) {
@@ -796,6 +863,9 @@ class KizunaRepository(private val context: Context) {
         name.lowercase(Locale.US).replace(Regex("\\d+")) { it.value.padStart(8, '0') }
 
     companion object {
+        const val CAT_MANGA_ID = "cat-manga"
+        const val CAT_NOVELS_ID = "cat-novels"
+
         private val DEMO_MANGA_IDS = setOf("demo-wisteria", "demo-lab", "demo-sketchbook")
 
         @Volatile

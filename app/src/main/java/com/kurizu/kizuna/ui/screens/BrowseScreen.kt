@@ -90,6 +90,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.kurizu.kizuna.KizunaViewModel
 import com.kurizu.kizuna.RemotePreviewInfo
+import com.kurizu.kizuna.data.Category
 import com.kurizu.kizuna.data.ExtensionManager
 import com.kurizu.kizuna.data.Manga
 import com.kurizu.kizuna.data.NovelSourceRegistry
@@ -236,6 +237,7 @@ private fun SourceList(
     var hideEmptyGlobal by rememberSaveable { mutableStateOf(false) }
     var selectedGlobal by remember { mutableStateOf<Pair<com.kurizu.kizuna.SourceSearchResult, RemoteManga>?>(null) }
     var multiSelectedGlobal by remember { mutableStateOf<Map<String, Pair<String, RemoteManga>>>(emptyMap()) }
+    var pendingGlobalAdd by remember { mutableStateOf<List<Pair<String, RemoteManga>>?>(null) }
     var globalChapterCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     val globalSearch by vm.globalSearch.collectAsStateWithLifecycle()
     val pinned = state.settings.pinnedSourceIds
@@ -652,18 +654,7 @@ private fun SourceList(
                                     }
                                 },
                                 onAdd = {
-                                    when {
-                                        res.sourceId == "mangadex" ->
-                                            vm.addRemote(item) { id -> onOpenManga(id) }
-                                        res.sourceId.startsWith("novel:") ->
-                                            vm.addNovelManga(res.sourceId, item) { id -> onOpenManga(id) }
-                                        else -> {
-                                            val sid = res.sourceId.removePrefix("ext:").toLongOrNull()
-                                            if (sid != null) {
-                                                vm.addExtensionManga(sid, item) { id -> onOpenManga(id) }
-                                            }
-                                        }
-                                    }
+                                    pendingGlobalAdd = listOf(res.sourceId to item)
                                 }
                             )
                         }
@@ -810,10 +801,45 @@ private fun SourceList(
                 ) {
                     val toAdd = multiSelectedGlobal.values.toList()
                     multiSelectedGlobal = emptyMap()
-                    vm.addMultipleRemote(toAdd)
+                    pendingGlobalAdd = toAdd
                 }
             }
         }
+    }
+
+    pendingGlobalAdd?.let { targets ->
+        val isSingle = targets.size == 1
+        val singleTarget = targets.firstOrNull()
+        val suggestNovel = targets.all { it.first.startsWith("novel:") }
+        val suggestManga = targets.all { !it.first.startsWith("novel:") }
+        AddToShelfCategoryDialog(
+            titleLabel = if (isSingle) singleTarget?.second?.title.orEmpty() else "${targets.size} titles",
+            categories = state.categories.sortedBy { it.order },
+            suggestManga = suggestManga,
+            suggestNovel = suggestNovel,
+            onCreateCategory = { name, onCreated -> vm.addCategory(name, onCreated) },
+            onConfirm = { chosenCatIds ->
+                pendingGlobalAdd = null
+                if (isSingle && singleTarget != null) {
+                    val (srcId, remote) = singleTarget
+                    when {
+                        srcId == "mangadex" ->
+                            vm.addRemote(remote, chosenCatIds) { id -> onOpenManga(id) }
+                        srcId.startsWith("novel:") ->
+                            vm.addNovelManga(srcId, remote, chosenCatIds) { id -> onOpenManga(id) }
+                        else -> {
+                            val sid = srcId.removePrefix("ext:").toLongOrNull()
+                            if (sid != null) {
+                                vm.addExtensionManga(sid, remote, chosenCatIds) { id -> onOpenManga(id) }
+                            }
+                        }
+                    }
+                } else {
+                    vm.addMultipleRemote(targets, chosenCatIds)
+                }
+            },
+            onDismiss = { pendingGlobalAdd = null }
+        )
     }
 
     selectedGlobal?.let { (res, item) ->
@@ -827,18 +853,7 @@ private fun SourceList(
             onOpenWebView = onOpenWebView,
             onAdd = {
                 selectedGlobal = null
-                when {
-                    res.sourceId == "mangadex" ->
-                        vm.addRemote(item) { id -> onOpenManga(id) }
-                    res.sourceId.startsWith("novel:") ->
-                        vm.addNovelManga(res.sourceId, item) { id -> onOpenManga(id) }
-                    else -> {
-                        val sid = res.sourceId.removePrefix("ext:").toLongOrNull()
-                        if (sid != null) {
-                            vm.addExtensionManga(sid, item) { id -> onOpenManga(id) }
-                        }
-                    }
-                }
+                pendingGlobalAdd = listOf(res.sourceId to item)
             }
         )
     }
@@ -1017,6 +1032,7 @@ private fun SourceBrowser(
     var chapterCounts by remember(activeSourceId) { mutableStateOf<Map<String, Int>>(emptyMap()) }
     var selected by remember { mutableStateOf<RemoteManga?>(null) }
     var multiSelected by remember(activeSourceId) { mutableStateOf<Map<String, RemoteManga>>(emptyMap()) }
+    var pendingSourceAdd by remember(activeSourceId) { mutableStateOf<List<RemoteManga>?>(null) }
     val selectMode = multiSelected.isNotEmpty()
 
     BackHandler(enabled = selectMode) {
@@ -1338,11 +1354,7 @@ private fun SourceBrowser(
                     }
                 },
                 onAdd = {
-                    when {
-                        novelMode -> vm.addNovelManga(activeSourceId, item) { id -> onOpenManga(id) }
-                        extensionMode && sourceId != null -> vm.addExtensionManga(sourceId, item) { id -> onOpenManga(id) }
-                        else -> vm.addRemote(item) { id -> onOpenManga(id) }
-                    }
+                    pendingSourceAdd = listOf(item)
                 }
             )
         }
@@ -1430,12 +1442,37 @@ private fun SourceBrowser(
                     text = "add (${multiSelected.size})",
                     icon = Icons.Default.Add
                 ) {
-                    val toAdd = multiSelected.values.map { activeSourceId to it }
+                    val toAdd = multiSelected.values.toList()
                     multiSelected = emptyMap()
-                    vm.addMultipleRemote(toAdd)
+                    pendingSourceAdd = toAdd
                 }
             }
         }
+    }
+
+    pendingSourceAdd?.let { itemsToAdd ->
+        val isSingle = itemsToAdd.size == 1
+        val singleItem = itemsToAdd.firstOrNull()
+        AddToShelfCategoryDialog(
+            titleLabel = if (isSingle) singleItem?.title.orEmpty() else "${itemsToAdd.size} titles",
+            categories = state.categories.sortedBy { it.order },
+            suggestManga = !novelMode,
+            suggestNovel = novelMode,
+            onCreateCategory = { name, onCreated -> vm.addCategory(name, onCreated) },
+            onConfirm = { chosenCatIds ->
+                pendingSourceAdd = null
+                if (isSingle && singleItem != null) {
+                    when {
+                        novelMode -> vm.addNovelManga(activeSourceId, singleItem, chosenCatIds) { id -> onOpenManga(id) }
+                        extensionMode && sourceId != null -> vm.addExtensionManga(sourceId, singleItem, chosenCatIds) { id -> onOpenManga(id) }
+                        else -> vm.addRemote(singleItem, chosenCatIds) { id -> onOpenManga(id) }
+                    }
+                } else {
+                    vm.addMultipleRemote(itemsToAdd.map { activeSourceId to it }, chosenCatIds)
+                }
+            },
+            onDismiss = { pendingSourceAdd = null }
+        )
     }
 
     selected?.let { item ->
@@ -1450,13 +1487,7 @@ private fun SourceBrowser(
             onAdd = {
                 val target = item
                 selected = null
-                if (novelMode) {
-                    vm.addNovelManga(activeSourceId, target) { id -> onOpenManga(id) }
-                } else if (extensionMode && sourceId != null) {
-                    vm.addExtensionManga(sourceId, target) { id -> onOpenManga(id) }
-                } else {
-                    vm.addRemote(target) { id -> onOpenManga(id) }
-                }
+                pendingSourceAdd = listOf(target)
             }
         )
     }
@@ -2463,6 +2494,170 @@ private fun RemoteDetailDialog(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = onAdd
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddToShelfCategoryDialog(
+    titleLabel: String,
+    categories: List<Category>,
+    suggestManga: Boolean,
+    suggestNovel: Boolean,
+    onCreateCategory: (String, (Category) -> Unit) -> Unit,
+    onConfirm: (List<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalKizunaPalette.current
+    val initialSelected = remember(categories, suggestManga, suggestNovel) {
+        buildSet {
+            if (suggestManga) {
+                categories.firstOrNull { it.name.equals("Manga", ignoreCase = true) }?.let { add(it.id) }
+            }
+            if (suggestNovel) {
+                categories.firstOrNull {
+                    it.name.equals("Novels", ignoreCase = true) || it.name.equals("Novel", ignoreCase = true)
+                }?.let { add(it.id) }
+            }
+        }
+    }
+    var selectedIds by remember(initialSelected) { mutableStateOf(initialSelected) }
+    var newCatName by remember { mutableStateOf("") }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            WindowCard(
+                title = "choose.categories",
+                badge = if (selectedIds.isEmpty()) "all only" else "${selectedIds.size} picked",
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+            ) {
+                if (titleLabel.isNotBlank()) {
+                    Text(
+                        "Adding “$titleLabel”",
+                        fontFamily = QuicksandFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        color = palette.cardText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+
+                if (categories.isEmpty()) {
+                    Text(
+                        "No categories yet. Create one below or add directly to All.",
+                        fontFamily = QuicksandFamily,
+                        fontSize = 12.sp,
+                        color = palette.cardTextSoft
+                    )
+                } else {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        categories.forEach { cat ->
+                            val checked = cat.id in selectedIds
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (checked) LocalAccent.current.copy(alpha = 0.22f) else palette.chipBg)
+                                    .border(
+                                        2.dp,
+                                        if (checked) LocalAccent.current else palette.border,
+                                        RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable {
+                                        selectedIds = if (checked) selectedIds - cat.id else selectedIds + cat.id
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(20.dp)
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(if (checked) LocalAccent.current else palette.cardBg)
+                                        .border(1.5.dp, palette.border, RoundedCornerShape(5.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (checked) {
+                                        Icon(Icons.Default.Check, null, tint = Ink, modifier = Modifier.size(13.dp))
+                                    }
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    cat.name,
+                                    fontFamily = QuicksandFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = palette.cardText,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PixelTextField(
+                        value = newCatName,
+                        onValueChange = { newCatName = it },
+                        placeholder = "new category...",
+                        modifier = Modifier.weight(1f),
+                        onDone = {
+                            val clean = newCatName.trim()
+                            if (clean.isNotBlank()) {
+                                newCatName = ""
+                                onCreateCategory(clean) { created ->
+                                    selectedIds = selectedIds + created.id
+                                }
+                            }
+                        }
+                    )
+                    IconButtonPixel(
+                        icon = Icons.Default.Add,
+                        contentDescription = "Create category",
+                        accent = LocalAccent.current,
+                        size = 40.dp
+                    ) {
+                        val clean = newCatName.trim()
+                        if (clean.isNotBlank()) {
+                            newCatName = ""
+                            onCreateCategory(clean) { created ->
+                                selectedIds = selectedIds + created.id
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PixelButton("cancel", accent = Mist, modifier = Modifier.weight(1f), onClick = onDismiss)
+                    PixelButton("add to shelf", icon = Icons.Default.Add, modifier = Modifier.weight(1f)) {
+                        onConfirm(selectedIds.toList())
+                    }
                 }
             }
         }

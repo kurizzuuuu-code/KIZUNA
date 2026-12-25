@@ -104,7 +104,7 @@ import com.kurizu.kizuna.ui.theme.PinkHot
 import com.kurizu.kizuna.ui.theme.QuicksandFamily
 import com.kurizu.kizuna.ui.theme.SilkscreenFamily
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun LibraryScreen(
     state: PersistedState,
@@ -120,6 +120,9 @@ fun LibraryScreen(
     onWriteNovel: () -> Unit = {},
     onChangeSort: (String, Boolean) -> Unit = { _, _ -> },
     onAddCategory: (String, (Category) -> Unit) -> Unit = { _, _ -> },
+    onRestoreBuiltInCategory: (String, (Category) -> Unit) -> Unit = { _, _ -> },
+    onRenameCategory: (String, String) -> Unit = { _, _ -> },
+    onDeleteCategory: (String) -> Unit = {},
     onSetCategories: (Set<String>, Set<String>, Set<String>) -> Unit = { _, _, _ -> },
     onMarkRead: (Set<String>) -> Unit = {},
     onMarkUnread: (Set<String>) -> Unit = {},
@@ -130,13 +133,13 @@ fun LibraryScreen(
 ) {
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
-    var typeFilter by rememberSaveable { mutableStateOf("all") }
     var filter by rememberSaveable { mutableStateOf("all") }
     var categoryFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
     var showCategoryDialog by remember { mutableStateOf(false) }
     var showNewCategoryDialog by remember { mutableStateOf(false) }
+    var editingCategory by remember { mutableStateOf<Category?>(null) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmAction by remember { mutableStateOf<String?>(null) } // "manga" or "chapters"
 
@@ -163,8 +166,6 @@ fun LibraryScreen(
     fun toggleSelect(mangaId: String) {
         selectedIds = if (mangaId in activeSelected) activeSelected - mangaId else activeSelected + mangaId
     }
-    val novelCount = remember(library) { library.count { it.isNovel } }
-    val mangaCount = remember(library) { library.count { !it.isNovel } }
     val categoryCounts = remember(library) {
         val counts = HashMap<String, Int>()
         library.forEach { manga ->
@@ -174,17 +175,8 @@ fun LibraryScreen(
         }
         counts
     }
-    val visible = remember(library, query, typeFilter, filter, activeCategoryFilter, settings.librarySort, settings.librarySortAscending) {
+    val visible = remember(library, query, filter, activeCategoryFilter, settings.librarySort, settings.librarySortAscending) {
         val filtered = library.filter { manga ->
-            val matchesType = if (activeCategoryFilter != null) {
-                true
-            } else {
-                when (typeFilter) {
-                    "manga" -> !manga.isNovel
-                    "novels" -> manga.isNovel
-                    else -> true
-                }
-            }
             val matchesQuery = query.isBlank() ||
                 manga.title.contains(query, ignoreCase = true) ||
                 manga.author.contains(query, ignoreCase = true) ||
@@ -197,7 +189,7 @@ fun LibraryScreen(
                 else -> true
             }
             val matchesCategory = activeCategoryFilter == null || activeCategoryFilter in manga.categoryIds
-            matchesType && matchesQuery && matchesFilter && matchesCategory
+            matchesQuery && matchesFilter && matchesCategory
         }
         val base = when (settings.librarySort) {
             "title" -> filtered.sortedByDescending { it.title.lowercase() }
@@ -344,31 +336,22 @@ fun LibraryScreen(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    listOf(
-                        Triple("all", "all", library.size),
-                        Triple("manga", "manga", mangaCount),
-                        Triple("novels", "novels", novelCount)
-                    ).forEach { (key, label, count) ->
-                        val active = activeCategoryFilter == null && typeFilter == key
-                        Box(
-                            Modifier
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(if (active) LocalAccent.current else androidx.compose.ui.graphics.Color.Transparent)
-                                .clickable {
-                                    categoryFilter = null
-                                    typeFilter = key
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                "$label ($count)",
-                                fontFamily = SilkscreenFamily,
-                                fontSize = 8.sp,
-                                color = if (active) Ink else palette.chipText,
-                                maxLines = 1
-                            )
-                        }
+                    val allActive = activeCategoryFilter == null
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (allActive) LocalAccent.current else androidx.compose.ui.graphics.Color.Transparent)
+                            .clickable { categoryFilter = null }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "all (${library.size})",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 8.sp,
+                            color = if (allActive) Ink else palette.chipText,
+                            maxLines = 1
+                        )
                     }
                     sortedCategories.forEach { cat ->
                         val catCount = categoryCounts[cat.id] ?: 0
@@ -377,10 +360,10 @@ fun LibraryScreen(
                             Modifier
                                 .clip(RoundedCornerShape(9.dp))
                                 .background(if (active) LocalAccent.current else androidx.compose.ui.graphics.Color.Transparent)
-                                .clickable {
-                                    typeFilter = "all"
-                                    categoryFilter = cat.id
-                                }
+                                .combinedClickable(
+                                    onClick = { categoryFilter = cat.id },
+                                    onLongClick = { editingCategory = cat }
+                                )
                                 .padding(horizontal = 12.dp, vertical = 7.dp),
                             contentAlignment = Alignment.Center
                         ) {
@@ -641,15 +624,42 @@ fun LibraryScreen(
     }
 
     if (showNewCategoryDialog) {
+        val hasMangaCat = sortedCategories.any { it.name.equals("Manga", ignoreCase = true) }
+        val hasNovelsCat = sortedCategories.any {
+            it.name.equals("Novels", ignoreCase = true) || it.name.equals("Novel", ignoreCase = true)
+        }
         NewCategoryDialog(
+            showRestoreManga = !hasMangaCat,
+            showRestoreNovels = !hasNovelsCat,
+            onRestoreBuiltIn = { kind ->
+                onRestoreBuiltInCategory(kind) { created ->
+                    categoryFilter = created.id
+                }
+                showNewCategoryDialog = false
+            },
             onCreate = { name ->
                 onAddCategory(name) { created ->
-                    typeFilter = "all"
                     categoryFilter = created.id
                 }
                 showNewCategoryDialog = false
             },
             onDismiss = { showNewCategoryDialog = false }
+        )
+    }
+
+    editingCategory?.let { cat ->
+        EditCategoryTabDialog(
+            category = cat,
+            onRename = { newName ->
+                onRenameCategory(cat.id, newName)
+                editingCategory = null
+            },
+            onDelete = {
+                if (categoryFilter == cat.id) categoryFilter = null
+                onDeleteCategory(cat.id)
+                editingCategory = null
+            },
+            onDismiss = { editingCategory = null }
         )
     }
 
@@ -1214,6 +1224,9 @@ private fun BatchCategorizeDialog(
 
 @Composable
 private fun NewCategoryDialog(
+    showRestoreManga: Boolean = false,
+    showRestoreNovels: Boolean = false,
+    onRestoreBuiltIn: (String) -> Unit = {},
     onCreate: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1237,11 +1250,35 @@ private fun NewCategoryDialog(
                     .fillMaxWidth()
             ) {
                 Text(
-                    "Add a new shelf tab (e.g. Manhwa, Favorites, Completed).",
+                    "Add a new shelf tab (hold any tab later to rename or delete it).",
                     fontFamily = QuicksandFamily,
                     fontSize = 13.sp,
                     color = palette.cardTextSoft
                 )
+                if (showRestoreManga || showRestoreNovels) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "put back:",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 7.sp,
+                            color = palette.cardTextSoft
+                        )
+                        if (showRestoreManga) {
+                            KizunaChip(text = "+ manga", selected = false) {
+                                onRestoreBuiltIn("manga")
+                            }
+                        }
+                        if (showRestoreNovels) {
+                            KizunaChip(text = "+ novels", selected = false) {
+                                onRestoreBuiltIn("novels")
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(10.dp))
                 PixelTextField(
                     value = name,
@@ -1258,6 +1295,63 @@ private fun NewCategoryDialog(
                         onCreate(name.trim())
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditCategoryTabDialog(
+    category: Category,
+    onRename: (String) -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalKizunaPalette.current
+    var name by remember(category.id) { mutableStateOf(category.name) }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            WindowCard(
+                title = "edit.category",
+                badge = "tab",
+                modifier = Modifier
+                    .widthIn(max = 380.dp)
+                    .fillMaxWidth()
+            ) {
+                Text(
+                    "Rename or remove “${category.name}”. Your titles stay safe in All.",
+                    fontFamily = QuicksandFamily,
+                    fontSize = 12.sp,
+                    color = palette.cardTextSoft
+                )
+                Spacer(Modifier.height(10.dp))
+                PixelTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    placeholder = "category name...",
+                    onDone = {
+                        if (name.trim().isNotBlank()) onRename(name.trim())
+                    }
+                )
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PixelButton("delete", icon = Icons.Default.Delete, accent = PinkHot, modifier = Modifier.weight(1f)) {
+                        onDelete()
+                    }
+                    PixelButton("save", enabled = name.trim().isNotBlank(), modifier = Modifier.weight(1f)) {
+                        onRename(name.trim())
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                PixelButton("cancel", accent = Mist, modifier = Modifier.fillMaxWidth(), onClick = onDismiss)
             }
         }
     }

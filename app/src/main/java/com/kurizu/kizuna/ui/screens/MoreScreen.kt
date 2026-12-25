@@ -823,6 +823,35 @@ fun MoreScreen(
                         )
                     }
                 }
+                val hasMangaCat = state.categories.any { it.name.equals("Manga", ignoreCase = true) }
+                val hasNovelsCat = state.categories.any {
+                    it.name.equals("Novels", ignoreCase = true) || it.name.equals("Novel", ignoreCase = true)
+                }
+                if (!hasMangaCat || !hasNovelsCat) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "restore:",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 7.sp,
+                            color = palette.cardTextSoft
+                        )
+                        if (!hasMangaCat) {
+                            KizunaChip(text = "+ manga", selected = false) {
+                                vm.restoreBuiltInCategory("manga")
+                            }
+                        }
+                        if (!hasNovelsCat) {
+                            KizunaChip(text = "+ novels", selected = false) {
+                                vm.restoreBuiltInCategory("novels")
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     PixelTextField(
