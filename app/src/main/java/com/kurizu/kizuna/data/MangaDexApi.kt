@@ -117,6 +117,53 @@ class MangaDexApi {
     }
 
     /**
+     * Fetches popular manga matching one or more genre tag names (tries AND for top 2 tags first,
+     * then falls back to OR across up to 3 tags so results are both accurate and plentiful).
+     */
+    suspend fun browseByTags(
+        tags: List<String>,
+        includeNsfw: Boolean = false,
+        limit: Int = 18
+    ): List<RemoteManga> = withContext(Dispatchers.IO) {
+        val uuids = tags.mapNotNull { resolveTagId(it) }.distinct().take(3)
+        if (uuids.isEmpty()) return@withContext emptyList()
+
+        fun query(tagList: List<String>, mode: String): List<RemoteManga> {
+            val url = base.newBuilder()
+                .addPathSegments("manga")
+                .addQueryParameter("limit", limit.toString())
+                .apply {
+                    tagList.forEach { addQueryParameter("includedTags[]", it) }
+                    addQueryParameter("includedTagsMode", mode)
+                }
+                .addQueryParameter("includes[]", "cover_art")
+                .addQueryParameter("includes[]", "author")
+                .addQueryParameter("contentRating[]", "safe")
+                .addQueryParameter("contentRating[]", "suggestive")
+                .apply {
+                    if (includeNsfw) {
+                        addQueryParameter("contentRating[]", "erotica")
+                        addQueryParameter("contentRating[]", "pornographic")
+                    }
+                }
+                .addQueryParameter("availableTranslatedLanguage[]", "en")
+                .addQueryParameter("hasAvailableChapters", "true")
+                .addQueryParameter("order[followedCount]", "desc")
+                .build()
+            return parseMangaList(requestJson(url.toString()))
+        }
+
+        if (uuids.size >= 2) {
+            val strict = runCatching { query(uuids.take(2), "AND") }.getOrDefault(emptyList())
+            if (strict.size >= 6) return@withContext strict
+            val broader = runCatching { query(uuids, "OR") }.getOrDefault(emptyList())
+            val seen = strict.map { it.id }.toMutableSet()
+            return@withContext (strict + broader.filter { seen.add(it.id) }).take(limit)
+        }
+        runCatching { query(uuids, "AND") }.getOrDefault(emptyList())
+    }
+
+    /**
      * Mihon shows every chapter the source can serve. MangaDex frequently has
      * titles with no English scanlation but plenty of readable chapters in other
      * languages, so fall back to an unfiltered feed instead of reporting the

@@ -1,5 +1,6 @@
 package com.kurizu.kizuna.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,8 +30,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -42,6 +45,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MoreVert
@@ -60,10 +65,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,7 +97,10 @@ import com.kurizu.kizuna.SourceSearchResult
 import com.kurizu.kizuna.data.Chapter
 import com.kurizu.kizuna.data.Manga
 import com.kurizu.kizuna.data.PersistedState
+import com.kurizu.kizuna.data.RecommendationEngine
 import com.kurizu.kizuna.data.RemoteManga
+import com.kurizu.kizuna.data.RemoteRecommendation
+import com.kurizu.kizuna.data.ShelfRecommendation
 import com.kurizu.kizuna.ui.components.CoverArt
 import com.kurizu.kizuna.ui.components.EmptyState
 import com.kurizu.kizuna.ui.components.IconButtonPixel
@@ -100,9 +111,12 @@ import com.kurizu.kizuna.ui.components.PixelProgress
 import com.kurizu.kizuna.ui.components.PixelTextField
 import com.kurizu.kizuna.ui.components.ScreenHeader
 import com.kurizu.kizuna.ui.components.Sticker
+import com.kurizu.kizuna.ui.components.VerticalFastScroller
 import com.kurizu.kizuna.ui.components.WindowCard
+import kotlinx.coroutines.launch
 import com.kurizu.kizuna.ui.components.imageModel
 import com.kurizu.kizuna.ui.components.relativeTime
+import com.kurizu.kizuna.ui.components.rememberSourceLabel
 import com.kurizu.kizuna.ui.components.sourceLabel
 import com.kurizu.kizuna.ui.components.statusLabel
 import com.kurizu.kizuna.ui.theme.ChangoFamily
@@ -131,6 +145,7 @@ fun DetailScreen(
     onSearchTag: (String) -> Unit = {},
     onSearchQuery: (String) -> Unit = {},
     onOpenWebView: (String, String) -> Unit = { _, _ -> },
+    onOpenManga: (String) -> Unit = {},
     vm: KizunaViewModel
 ) {
     val manga = state.library.firstOrNull { it.id == mangaId }
@@ -158,9 +173,38 @@ fun DetailScreen(
     var confirmDelete by remember { mutableStateOf(false) }
     var showCategories by remember { mutableStateOf(false) }
     var showMigrate by remember { mutableStateOf(false) }
+    var synopsisExpanded by remember(manga.id) { mutableStateOf(true) }
     var detailTab by remember(manga.id) { mutableStateOf("chapters") } // "chapters" or "gallery"
     var illustrations by remember(manga.id) { mutableStateOf<List<NovelIllustration>>(emptyList()) }
     var lightboxIdx by remember { mutableStateOf<Int?>(null) }
+    val listState = rememberLazyListState()
+    val scrollScope = rememberCoroutineScope()
+
+    // Similar-genre recommendations (on shelf + live online discover)
+    val primaryGenres = remember(manga.id, manga.tags, manga.description) {
+        RecommendationEngine.extractGenres(manga)
+    }
+    val shelfRecs = remember(manga.id, manga.tags, manga.author, state.library) {
+        RecommendationEngine.recommendFromShelf(manga, state.library, limit = 12)
+    }
+    var recTab by remember(manga.id) {
+        mutableStateOf(if (shelfRecs.isNotEmpty()) "shelf" else "discover")
+    }
+    var onlineRecs by remember(manga.id) { mutableStateOf<List<RemoteRecommendation>>(emptyList()) }
+    var onlineRecsLoading by remember(manga.id) { mutableStateOf(false) }
+    var onlineRecsLoaded by remember(manga.id) { mutableStateOf(false) }
+    var onlineRecsRetryTick by remember(manga.id) { mutableIntStateOf(0) }
+    var selectedRemoteRec by remember { mutableStateOf<RemoteRecommendation?>(null) }
+    var pendingRecAdd by remember { mutableStateOf<RemoteRecommendation?>(null) }
+
+    LaunchedEffect(manga.id, recTab, onlineRecsRetryTick) {
+        if (recTab == "discover" && (!onlineRecsLoaded || onlineRecsRetryTick > 0)) {
+            onlineRecsLoading = true
+            onlineRecs = vm.fetchSimilarOnline(manga, forceRefresh = onlineRecsRetryTick > 0)
+            onlineRecsLoading = false
+            onlineRecsLoaded = true
+        }
+    }
 
     val downloads by vm.downloads.collectAsStateWithLifecycle()
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
@@ -212,7 +256,7 @@ fun DetailScreen(
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    sourceLabel(manga.source),
+                    rememberSourceLabel(manga.source),
                     fontFamily = SilkscreenFamily,
                     fontSize = 9.sp,
                     color = Lilac,
@@ -352,9 +396,11 @@ fun DetailScreen(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
+            Box(Modifier.fillMaxSize()) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 28.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 22.dp, top = 0.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
 
@@ -493,19 +539,64 @@ fun DetailScreen(
 
         if (manga.description.isNotBlank()) {
             item {
+                val palette = LocalKizunaPalette.current
                 WindowCard(
                     title = "readme.txt",
-                    badge = "synopsis",
+                    badge = if (synopsisExpanded) "synopsis" else "hidden",
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        manga.description,
-                        fontFamily = QuicksandFamily,
-                        fontSize = 13.sp,
-                        lineHeight = 20.sp,
-                        color = LocalKizunaPalette.current.cardTextSoft
-                    )
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { synopsisExpanded = !synopsisExpanded }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (synopsisExpanded) "hide synopsis" else "show synopsis",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 8.sp,
+                            color = LocalAccent.current,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = if (synopsisExpanded) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
+                            contentDescription = if (synopsisExpanded) "Hide synopsis" else "Show synopsis",
+                            tint = palette.cardTextSoft,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    AnimatedVisibility(visible = synopsisExpanded) {
+                        Text(
+                            manga.description,
+                            fontFamily = QuicksandFamily,
+                            fontSize = 13.sp,
+                            lineHeight = 20.sp,
+                            color = palette.cardTextSoft,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
                 }
+            }
+        }
+
+        if (shelfRecs.isNotEmpty() || primaryGenres.isNotEmpty() || manga.remoteId != null) {
+            item {
+                SimilarRecommendationsCard(
+                    isNovel = isNovel,
+                    sourceDisplayName = rememberSourceLabel(manga.source),
+                    primaryGenres = primaryGenres,
+                    recTab = recTab,
+                    shelfRecs = shelfRecs,
+                    onlineRecs = onlineRecs,
+                    onlineLoading = onlineRecsLoading,
+                    onSelectTab = { recTab = it },
+                    onRefreshOnline = { onlineRecsRetryTick++ },
+                    onOpenShelfManga = onOpenManga,
+                    onSelectOnlineRec = { selectedRemoteRec = it },
+                    onSearchGenre = onSearchTag
+                )
             }
         }
 
@@ -670,7 +761,110 @@ fun DetailScreen(
                     }
                 }
             }
+
+            // Fast-scroll vertical slider for long chapter lists
+            val totalListItems by remember { derivedStateOf { listState.layoutInfo.totalItemsCount } }
+            val scrollFraction by remember {
+                derivedStateOf {
+                    val info = listState.layoutInfo
+                    val maxIdx = (info.totalItemsCount - info.visibleItemsInfo.size).coerceAtLeast(1)
+                    (listState.firstVisibleItemIndex.toFloat() / maxIdx.toFloat()).coerceIn(0f, 1f)
+                }
+            }
+            val headerItemCount = remember(manga.description, activeDownload, shelfRecs.size, primaryGenres.size, manga.remoteId) {
+                var c = 4 // hero, actions, progress, chapter header
+                if (activeDownload != null) c++
+                if (manga.description.isNotBlank()) c++
+                if (shelfRecs.isNotEmpty() || primaryGenres.isNotEmpty() || manga.remoteId != null) c++
+                c
+            }
+            val fastScrollLabel by remember(sorted, headerItemCount, detailTab) {
+                derivedStateOf {
+                    val idx = listState.firstVisibleItemIndex
+                    if (detailTab != "chapters" || idx < headerItemCount) {
+                        "top"
+                    } else {
+                        val ch = sorted.getOrNull(idx - headerItemCount)
+                        when {
+                            ch == null -> "${sorted.size}/${sorted.size}"
+                            ch.number.isNotBlank() -> "ch ${ch.number}"
+                            else -> ch.title.take(14)
+                        }
+                    }
+                }
+            }
+            VerticalFastScroller(
+                fraction = scrollFraction,
+                visible = totalListItems > 8,
+                bubbleLabel = fastScrollLabel,
+                onFractionChange = { f ->
+                    val maxIdx = (totalListItems - 1).coerceAtLeast(0)
+                    val target = (f * maxIdx).toInt().coerceIn(0, maxIdx)
+                    scrollScope.launch { listState.scrollToItem(target) }
+                },
+                modifier = Modifier.align(Alignment.CenterEnd)
+            )
+            }
         }
+    }
+
+    selectedRemoteRec?.let { rec ->
+        RemoteDetailDialog(
+            item = rec.item,
+            sourceId = rec.sourceId,
+            badge = rec.sourceName,
+            vm = vm,
+            onDismiss = { selectedRemoteRec = null },
+            onOpenReader = onOpenReader,
+            onOpenWebView = onOpenWebView,
+            onAdd = {
+                selectedRemoteRec = null
+                if (state.settings.askCategoryOnAdd) {
+                    pendingRecAdd = rec
+                } else {
+                    val cats = vm.resolveDefaultCategoriesForAdd(rec.sourceId.startsWith("novel:"))
+                    when {
+                        rec.sourceId == "mangadex" ->
+                            vm.addRemote(rec.item, cats) { id -> onOpenManga(id) }
+                        rec.sourceId.startsWith("novel:") ->
+                            vm.addNovelManga(rec.sourceId, rec.item, cats) { id -> onOpenManga(id) }
+                        rec.sourceId.startsWith("ext:") -> {
+                            val sid = rec.sourceId.removePrefix("ext:").toLongOrNull()
+                            if (sid != null) {
+                                vm.addExtensionManga(sid, rec.item, cats) { id -> onOpenManga(id) }
+                            }
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    pendingRecAdd?.let { rec ->
+        val recIsNovel = rec.sourceId.startsWith("novel:")
+        AddToShelfCategoryDialog(
+            titleLabel = rec.item.title,
+            categories = state.categories.sortedBy { it.order },
+            suggestManga = !recIsNovel,
+            suggestNovel = recIsNovel,
+            onCreateCategory = { name, onCreated -> vm.addCategory(name, onCreated) },
+            onConfirm = { chosenCatIds ->
+                pendingRecAdd = null
+                when {
+                    rec.sourceId == "mangadex" ->
+                        vm.addRemote(rec.item, chosenCatIds) { id -> onOpenManga(id) }
+                    rec.sourceId.startsWith("novel:") ->
+                        vm.addNovelManga(rec.sourceId, rec.item, chosenCatIds) { id -> onOpenManga(id) }
+                    rec.sourceId.startsWith("ext:") -> {
+                        val sid = rec.sourceId.removePrefix("ext:").toLongOrNull()
+                        if (sid != null) {
+                            vm.addExtensionManga(sid, rec.item, chosenCatIds) { id -> onOpenManga(id) }
+                        }
+                    }
+                }
+            },
+            onDismiss = { pendingRecAdd = null }
+        )
     }
 
     if (showCategories) {
@@ -987,6 +1181,15 @@ private fun HeroCard(
                     )
                 }
                 Spacer(Modifier.height(6.dp))
+                Text(
+                    "source: ${rememberSourceLabel(manga.source)}",
+                    fontFamily = SilkscreenFamily,
+                    fontSize = 8.sp,
+                    color = LocalAccent.current,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(2.dp))
                 Text(
                     "${manga.chapters.size} chapters · ${manga.unreadCount} unread",
                     fontFamily = SilkscreenFamily,
@@ -1344,5 +1547,248 @@ private fun MigrateSourceDialog(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun SimilarRecommendationsCard(
+    isNovel: Boolean,
+    sourceDisplayName: String,
+    primaryGenres: List<String>,
+    recTab: String,
+    shelfRecs: List<ShelfRecommendation>,
+    onlineRecs: List<RemoteRecommendation>,
+    onlineLoading: Boolean,
+    onSelectTab: (String) -> Unit,
+    onRefreshOnline: () -> Unit,
+    onOpenShelfManga: (String) -> Unit,
+    onSelectOnlineRec: (RemoteRecommendation) -> Unit,
+    onSearchGenre: (String) -> Unit
+) {
+    val palette = LocalKizunaPalette.current
+    val badgeText = primaryGenres.take(2).joinToString(" · ").ifBlank {
+        if (isNovel) "novels" else "manga"
+    }
+
+    WindowCard(
+        title = "similar.rec",
+        badge = badgeText.take(22),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            KizunaChip(
+                text = "on shelf (${shelfRecs.size})",
+                selected = recTab == "shelf"
+            ) { onSelectTab("shelf") }
+            KizunaChip(
+                text = "discover",
+                selected = recTab == "discover"
+            ) { onSelectTab("discover") }
+            Spacer(Modifier.weight(1f))
+            primaryGenres.firstOrNull()?.let { topGenre ->
+                KizunaChip(
+                    text = "more",
+                    selected = false
+                ) { onSearchGenre(topGenre) }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        if (recTab == "shelf") {
+            if (shelfRecs.isEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        "No other titles on your shelf share these genres yet.",
+                        fontFamily = QuicksandFamily,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = palette.cardTextSoft,
+                        modifier = Modifier.weight(1f)
+                    )
+                    KizunaChip(text = "discover online", selected = true) {
+                        onSelectTab("discover")
+                    }
+                }
+            } else {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(end = 2.dp)
+                ) {
+                    items(shelfRecs, key = { it.manga.id }) { rec ->
+                        val recIsNovel = RecommendationEngine.isNovel(rec.manga)
+                        val recSource = rememberSourceLabel(rec.manga.source)
+                        val matchPill = when {
+                            rec.sameAuthor && rec.sharedGenres.isEmpty() -> "author"
+                            rec.sharedGenres.size >= 2 -> "${rec.sharedGenres.size} tags"
+                            rec.sharedGenres.size == 1 -> rec.sharedGenres.first().take(11).lowercase()
+                            else -> "similar"
+                        }
+                        val subLabel = buildString {
+                            append(recSource)
+                            if (rec.sharedGenres.isNotEmpty()) {
+                                append(" · ")
+                                append(rec.sharedGenres.first())
+                            } else if (rec.sameAuthor) {
+                                append(" · same author")
+                            }
+                        }
+                        RecommendationPosterCard(
+                            cover = rec.manga.cover,
+                            title = rec.manga.title,
+                            subtitle = subLabel,
+                            badge = matchPill,
+                            isNovel = recIsNovel,
+                            onClick = { onOpenShelfManga(rec.manga.id) }
+                        )
+                    }
+                }
+            }
+        } else {
+            when {
+                onlineLoading -> {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        KizunaLoadingMascot(size = 44.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "finding similar on ${sourceDisplayName.lowercase()}...",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 8.sp,
+                            color = palette.cardTextSoft
+                        )
+                    }
+                }
+                onlineRecs.isEmpty() -> {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "Couldn't fetch similar titles from $sourceDisplayName right now.",
+                            fontFamily = QuicksandFamily,
+                            fontSize = 12.sp,
+                            color = palette.cardTextSoft,
+                            modifier = Modifier.weight(1f)
+                        )
+                        KizunaChip(text = "retry", selected = false, onClick = onRefreshOnline)
+                    }
+                }
+                else -> {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(end = 2.dp)
+                    ) {
+                        items(onlineRecs, key = { "${it.sourceId}:${it.item.id}" }) { rec ->
+                            RecommendationPosterCard(
+                                cover = rec.item.coverUrl,
+                                title = rec.item.title,
+                                subtitle = rec.sourceName,
+                                badge = rec.matchedGenre.take(11).lowercase(),
+                                isNovel = rec.sourceId.startsWith("novel:"),
+                                onClick = { onSelectOnlineRec(rec) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecommendationPosterCard(
+    cover: String,
+    title: String,
+    subtitle: String,
+    badge: String,
+    isNovel: Boolean,
+    onClick: () -> Unit
+) {
+    val palette = LocalKizunaPalette.current
+    Column(
+        modifier = Modifier
+            .width(104.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(0.7f)
+                .clip(RoundedCornerShape(10.dp))
+                .background(InkSoft)
+                .border(2.dp, palette.border, RoundedCornerShape(10.dp))
+        ) {
+            CoverArt(cover, Modifier.fillMaxSize(), title)
+            if (badge.isNotBlank()) {
+                Text(
+                    badge,
+                    fontFamily = SilkscreenFamily,
+                    fontSize = 6.sp,
+                    color = Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(LocalAccent.current.copy(alpha = 0.94f))
+                        .border(1.dp, Ink, RoundedCornerShape(4.dp))
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                )
+            }
+            if (isNovel) {
+                Text(
+                    "LN",
+                    fontFamily = SilkscreenFamily,
+                    fontSize = 6.sp,
+                    color = Paper,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Ink.copy(alpha = 0.85f))
+                        .border(1.dp, Lilac, RoundedCornerShape(4.dp))
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                )
+            }
+        }
+        Spacer(Modifier.height(5.dp))
+        Text(
+            title,
+            fontFamily = QuicksandFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
+            color = palette.cardText,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (subtitle.isNotBlank()) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                subtitle,
+                fontFamily = QuicksandFamily,
+                fontSize = 9.sp,
+                lineHeight = 12.sp,
+                color = palette.cardTextSoft,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }

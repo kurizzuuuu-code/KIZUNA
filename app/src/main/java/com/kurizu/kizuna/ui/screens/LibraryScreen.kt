@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -59,11 +60,14 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -396,6 +400,8 @@ fun LibraryScreen(
             Spacer(Modifier.height(6.dp))
         }
 
+        val gridState = rememberLazyGridState()
+        val gridScrollScope = rememberCoroutineScope()
         PullToRefreshBox(
             isRefreshing = refreshing,
             onRefresh = onRefresh,
@@ -403,10 +409,12 @@ fun LibraryScreen(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
+            Box(Modifier.fillMaxSize()) {
             LazyVerticalGrid(
+                state = gridState,
                 columns = columns,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 26.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 22.dp, top = 4.dp, bottom = 26.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -518,6 +526,33 @@ fun LibraryScreen(
                         Sticker("♡ made by kurizu · local first", rotate = -2f)
                     }
                 }
+            }
+
+            val totalGridItems by remember { derivedStateOf { gridState.layoutInfo.totalItemsCount } }
+            val gridScrollFraction by remember {
+                derivedStateOf {
+                    val info = gridState.layoutInfo
+                    val maxIdx = (info.totalItemsCount - info.visibleItemsInfo.size).coerceAtLeast(1)
+                    (gridState.firstVisibleItemIndex.toFloat() / maxIdx.toFloat()).coerceIn(0f, 1f)
+                }
+            }
+            val gridScrollLabel by remember(visible.size) {
+                derivedStateOf {
+                    val pos = gridState.firstVisibleItemIndex.coerceIn(0, visible.size)
+                    if (visible.isEmpty()) "" else "${(pos + 1).coerceAtMost(visible.size)} / ${visible.size}"
+                }
+            }
+            com.kurizu.kizuna.ui.components.VerticalFastScroller(
+                fraction = gridScrollFraction,
+                visible = visible.size >= 10 && totalGridItems > 10,
+                bubbleLabel = gridScrollLabel,
+                onFractionChange = { f ->
+                    val maxIdx = (totalGridItems - 1).coerceAtLeast(0)
+                    val target = (f * maxIdx).toInt().coerceIn(0, maxIdx)
+                    gridScrollScope.launch { gridState.scrollToItem(target) }
+                },
+                modifier = Modifier.align(Alignment.CenterEnd)
+            )
             }
         }
 
@@ -827,7 +862,7 @@ private fun LibraryListRow(
                 Text(
                     listOfNotNull(
                         manga.author.takeIf { it.isNotBlank() },
-                        manga.source,
+                        com.kurizu.kizuna.ui.components.rememberSourceLabel(manga.source),
                         relativeTime(manga.lastReadAt).takeIf { manga.lastReadAt > 0L }
                     ).joinToString(" · "),
                     fontFamily = SilkscreenFamily,

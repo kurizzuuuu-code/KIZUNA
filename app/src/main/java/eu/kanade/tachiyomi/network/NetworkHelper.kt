@@ -68,9 +68,9 @@ class NetworkHelper(val context: Context) {
             .readTimeout(25, TimeUnit.SECONDS)
             .callTimeout(90, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
+            .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider))
             .addInterceptor(compressionSanitizer)
             .addInterceptor(CloudflareInterceptor(context, cookieJar, CoroutineScope(Dispatchers.Default), ::defaultUserAgentProvider))
-            .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider))
             .addInterceptor(UncaughtExceptionInterceptor())
             // Do not overwrite a User-Agent an extension set on its request: several sources
             // reject or serve different images when their own UA is replaced.
@@ -82,9 +82,15 @@ class NetworkHelper(val context: Context) {
         get() = client
 
     private val cachedUserAgent: String by lazy {
-        runCatching { WebSettings.getDefaultUserAgent(context) }
-            .getOrNull()
-            ?.takeIf { it.isNotBlank() }
+        val raw = runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull().orEmpty()
+        // Strip Android WebView tokens (`; wv` and `Version/4.0`) that Madara / Cloudflare WAFs
+        // immediately reject — matching Mihon's clean browser User-Agent behavior.
+        val cleaned = raw
+            .replace(Regex(";\\s*wv(?=\\))", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\bVersion/\\d+(?:\\.\\d+)*\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+        cleaned.takeIf { it.isNotBlank() && it.contains("Mozilla/", ignoreCase = true) }
             ?: "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE ?: "13"}; ${Build.MODEL ?: "Mobile"}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     }
 

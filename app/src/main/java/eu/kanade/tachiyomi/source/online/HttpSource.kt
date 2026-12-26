@@ -264,7 +264,12 @@ abstract class HttpSource : CatalogueSource {
             "Source developers should make their own implementation according to their needs.",
     )
     open fun mangaDetailsRequest(manga: SManga): Request {
-        return GET(baseUrl + manga.url, headers)
+        val target = if (manga.url.startsWith("http://") || manga.url.startsWith("https://")) {
+            manga.url
+        } else {
+            baseUrl + manga.url
+        }
+        return GET(target, headers)
     }
 
     /**
@@ -305,7 +310,12 @@ abstract class HttpSource : CatalogueSource {
             "Source developers should make their own implementation according to their needs.",
     )
     protected open fun chapterListRequest(manga: SManga): Request {
-        return GET(baseUrl + manga.url, headers)
+        val target = if (manga.url.startsWith("http://") || manga.url.startsWith("https://")) {
+            manga.url
+        } else {
+            baseUrl + manga.url
+        }
+        return GET(target, headers)
     }
 
     /**
@@ -345,7 +355,12 @@ abstract class HttpSource : CatalogueSource {
             "Source developers should make their own implementation according to their needs.",
     )
     protected open fun pageListRequest(chapter: SChapter): Request {
-        return GET(baseUrl + chapter.url, headers)
+        val target = if (chapter.url.startsWith("http://") || chapter.url.startsWith("https://")) {
+            chapter.url
+        } else {
+            baseUrl + chapter.url
+        }
+        return GET(target, headers)
     }
 
     /**

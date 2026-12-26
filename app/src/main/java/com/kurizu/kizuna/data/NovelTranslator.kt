@@ -10,8 +10,16 @@ import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -20,6 +28,7 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -49,13 +58,15 @@ object NovelTranslator {
 
     private val httpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
 
     private val translators = ConcurrentHashMap<String, Translator>()
+    private val chapterLocks = ConcurrentHashMap<String, Mutex>()
 
     private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->
         addOnSuccessListener { result ->
@@ -179,6 +190,33 @@ object NovelTranslator {
 
     fun clearCacheForManga(context: Context, mangaId: String) {
         File(context.cacheDir, "kizuna-novel-tr/$mangaId").deleteRecursively()
+    }
+
+    fun effectiveMode(mode: String, hasGeminiKey: Boolean): String = when {
+        mode == MODE_AI && hasGeminiKey -> MODE_AI
+        mode == MODE_OFFLINE -> MODE_OFFLINE
+        else -> MODE_ONLINE
+    }
+
+    /**
+     * Fast disk check used by continuous lookahead pre-translation so already-cached
+     * upcoming chapters don't need to re-fetch or re-hit translation APIs.
+     */
+    fun hasCachedTranslation(
+        context: Context,
+        mangaId: String,
+        chapterId: String,
+        requestedLang: String,
+        mode: String,
+        hasGeminiKey: Boolean
+    ): Boolean {
+        val eff = effectiveMode(mode, hasGeminiKey)
+        val langs = when (requestedLang.lowercase()) {
+            LANG_KOREAN -> listOf(LANG_KOREAN)
+            LANG_CHINESE -> listOf(LANG_CHINESE)
+            else -> listOf(LANG_KOREAN, LANG_CHINESE)
+        }
+        return langs.any { lang -> cacheFile(context, mangaId, chapterId, lang, eff).isFile }
     }
 
     /**
@@ -366,7 +404,8 @@ object NovelTranslator {
         mode: String = MODE_ONLINE,
         geminiApiKey: String = "",
         geminiModel: String = "gemini-2.5-flash-lite",
-        onProgress: (done: Int, total: Int, status: String) -> Unit = { _, _, _ -> }
+        onProgress: (done: Int, total: Int, status: String) -> Unit = { _, _, _ -> },
+        onPartialResult: (Pair<String, List<String>>) -> Unit = {}
     ): Pair<String, List<String>> = withContext(Dispatchers.IO) {
         if (blocks.isEmpty()) return@withContext (requestedLang to blocks)
 
@@ -379,71 +418,74 @@ object NovelTranslator {
             return@withContext ("en" to blocks)
         }
 
-        val effectiveMode = when {
-            mode == MODE_AI && geminiApiKey.isNotBlank() -> MODE_AI
-            mode == MODE_OFFLINE -> MODE_OFFLINE
-            else -> MODE_ONLINE
-        }
+        val effectiveMode = effectiveMode(mode, geminiApiKey.isNotBlank())
+        val lockKey = "$mangaId:$chapterId:$resolvedLang:$effectiveMode"
+        val mutex = chapterLocks.getOrPut(lockKey) { Mutex() }
 
-        // Fast path: disk cache hit
-        val cachedFile = cacheFile(context, mangaId, chapterId, resolvedLang, effectiveMode)
-        if (cachedFile.isFile) {
-            val cached = runCatching { cachedFile.readText(Charsets.UTF_8).split(BLOCK_SEPARATOR) }.getOrNull()
-            if (cached != null && cached.size == blocks.size) {
-                return@withContext (resolvedLang to cached)
+        mutex.withLock {
+            // Fast path: disk cache hit (including if a background pre-translator just finished it!)
+            val cachedFile = cacheFile(context, mangaId, chapterId, resolvedLang, effectiveMode)
+            if (cachedFile.isFile) {
+                val cached = runCatching { cachedFile.readText(Charsets.UTF_8).split(BLOCK_SEPARATOR) }.getOrNull()
+                if (cached != null && cached.size == blocks.size) {
+                    return@withLock (resolvedLang to cached)
+                }
             }
-        }
 
-        var usedMode = effectiveMode
-        val translatedBlocks = when (effectiveMode) {
-            MODE_AI -> translateWithGemini(
-                blocks = blocks,
-                resolvedLang = resolvedLang,
-                apiKey = geminiApiKey,
-                model = geminiModel,
-                onProgress = onProgress
-            )
-            MODE_ONLINE -> runCatching {
-                translateOnlineGoogle(
+            var usedMode = effectiveMode
+            val translatedBlocks = when (effectiveMode) {
+                MODE_AI -> translateWithGemini(
+                    blocks = blocks,
+                    resolvedLang = resolvedLang,
+                    apiKey = geminiApiKey,
+                    model = geminiModel,
+                    onProgress = onProgress,
+                    onPartialBlocks = { partial -> onPartialResult(resolvedLang to partial) }
+                )
+                MODE_ONLINE -> runCatching {
+                    translateOnlineGoogle(
+                        blocks = blocks,
+                        resolvedLang = resolvedLang,
+                        onProgress = onProgress,
+                        onPartialBlocks = { partial -> onPartialResult(resolvedLang to partial) }
+                    )
+                }.getOrElse { onlineErr ->
+                    if (onlineErr is kotlinx.coroutines.CancellationException) throw onlineErr
+                    // If device is offline and ML Kit pack is already downloaded, seamlessly fall back
+                    if (isModelDownloaded(resolvedLang)) {
+                        usedMode = MODE_OFFLINE
+                        onProgress(0, blocks.size, "no internet · using offline pack...")
+                        translateOfflineMlKit(blocks, resolvedLang, onProgress)
+                    } else {
+                        throw onlineErr
+                    }
+                }
+                else -> translateOfflineMlKit(
                     blocks = blocks,
                     resolvedLang = resolvedLang,
                     onProgress = onProgress
                 )
-            }.getOrElse { onlineErr ->
-                // If device is offline and ML Kit pack is already downloaded, seamlessly fall back
-                if (isModelDownloaded(resolvedLang)) {
-                    usedMode = MODE_OFFLINE
-                    onProgress(0, blocks.size, "no internet · using offline pack...")
-                    translateOfflineMlKit(blocks, resolvedLang, onProgress)
-                } else {
-                    throw onlineErr
-                }
             }
-            else -> translateOfflineMlKit(
-                blocks = blocks,
-                resolvedLang = resolvedLang,
-                onProgress = onProgress
-            )
-        }
 
-        val outFile = cacheFile(context, mangaId, chapterId, resolvedLang, usedMode)
-        runCatching {
-            outFile.parentFile?.mkdirs()
-            outFile.writeText(translatedBlocks.joinToString(BLOCK_SEPARATOR), Charsets.UTF_8)
+            val outFile = cacheFile(context, mangaId, chapterId, resolvedLang, usedMode)
+            runCatching {
+                outFile.parentFile?.mkdirs()
+                outFile.writeText(translatedBlocks.joinToString(BLOCK_SEPARATOR), Charsets.UTF_8)
+            }
+            resolvedLang to translatedBlocks
         }
-        resolvedLang to translatedBlocks
     }
 
     /**
      * Translates using Google's full modern cloud NMT model (free, zero API key needed).
-     * Dramatically better grammar, idioms, and character name handling than the 30 MB
-     * offline ML Kit model; cached locally on disk after first translation.
+     * Runs up to 3 batches concurrently and streams partial results as each batch lands.
      */
-    private fun translateOnlineGoogle(
+    private suspend fun translateOnlineGoogle(
         blocks: List<String>,
         resolvedLang: String,
-        onProgress: (done: Int, total: Int, status: String) -> Unit
-    ): List<String> {
+        onProgress: (done: Int, total: Int, status: String) -> Unit,
+        onPartialBlocks: (List<String>) -> Unit = {}
+    ): List<String> = coroutineScope {
         val result = blocks.toMutableList()
         val sl = if (resolvedLang == LANG_CHINESE) "zh-CN" else "ko"
         val langLabel = displayName(resolvedLang).lowercase()
@@ -452,15 +494,15 @@ object NovelTranslator {
             val t = blocks[i].trim()
             t.isNotBlank() && !(t.startsWith("[[IMG:") && t.endsWith("]]")) && containsCjkOrHangul(t)
         }
-        if (targets.isEmpty()) return result
+        if (targets.isEmpty()) return@coroutineScope result
 
-        // Batch up to ~10 paragraphs / ~1500 chars per request so Google keeps sentence context
+        // Larger batches (~22 paragraphs / ~3200 chars) + 3 concurrent calls for fast turnaround
         val batches = mutableListOf<List<Int>>()
         var current = mutableListOf<Int>()
         var chars = 0
         for (idx in targets) {
             val len = blocks[idx].trim().length
-            if (current.isNotEmpty() && (current.size >= 10 || chars + len > 1500)) {
+            if (current.isNotEmpty() && (current.size >= 22 || chars + len > 3200)) {
                 batches += current
                 current = mutableListOf()
                 chars = 0
@@ -470,31 +512,41 @@ object NovelTranslator {
         }
         if (current.isNotEmpty()) batches += current
 
-        var done = 0
-        for ((bIdx, batchIndices) in batches.withIndex()) {
-            onProgress(done, targets.size, "translating $langLabel (batch ${bIdx + 1}/${batches.size})...")
-            val joined = batchIndices.joinToString("\n$ONLINE_SEP_MARKER\n") { idx ->
-                blocks[idx].trim().replace("\r\n", "\n").replace('\n', ' ')
-            }
-            val translatedJoined = callGoogleTranslate(sl, joined)
-            val splitRegex = Regex("""\s*\|\|\|\s*KIZ_99\s*\|\|\|\s*""", RegexOption.IGNORE_CASE)
-            val parts = translatedJoined.split(splitRegex).map { it.trim() }
+        onProgress(0, targets.size, "translating $langLabel (${batches.size} ${if (batches.size == 1) "part" else "parts"})...")
+        val gate = Semaphore(3)
+        val writeMutex = Mutex()
+        val doneCount = AtomicInteger(0)
+        val splitRegex = Regex("""\s*\|\|\|\s*KIZ_99\s*\|\|\|\s*""", RegexOption.IGNORE_CASE)
 
-            if (parts.size == batchIndices.size) {
-                batchIndices.forEachIndexed { pos, blockIdx ->
-                    result[blockIdx] = postProcessEnglish(parts[pos])
-                }
-            } else {
-                // Fallback: translate each paragraph individually if separator count drifted
-                for (blockIdx in batchIndices) {
-                    val single = callGoogleTranslate(sl, blocks[blockIdx].trim().replace('\n', ' '))
-                    result[blockIdx] = postProcessEnglish(single)
+        val jobs = batches.map { batchIndices ->
+            async(Dispatchers.IO) {
+                gate.withPermit {
+                    val joined = batchIndices.joinToString("\n$ONLINE_SEP_MARKER\n") { idx ->
+                        blocks[idx].trim().replace("\r\n", "\n").replace('\n', ' ')
+                    }
+                    val translatedJoined = callGoogleTranslate(sl, joined)
+                    val parts = translatedJoined.split(splitRegex).map { it.trim() }
+
+                    val pairs: List<Pair<Int, String>> = if (parts.size == batchIndices.size) {
+                        batchIndices.mapIndexed { pos, blockIdx -> blockIdx to postProcessEnglish(parts[pos]) }
+                    } else {
+                        batchIndices.map { blockIdx ->
+                            val single = callGoogleTranslate(sl, blocks[blockIdx].trim().replace('\n', ' '))
+                            blockIdx to postProcessEnglish(single)
+                        }
+                    }
+
+                    val done = doneCount.addAndGet(batchIndices.size)
+                    writeMutex.withLock {
+                        pairs.forEach { (blockIdx, text) -> result[blockIdx] = text }
+                        onPartialBlocks(result.toList())
+                    }
+                    onProgress(done, targets.size, "translating $langLabel $done/${targets.size}...")
                 }
             }
-            done += batchIndices.size
-            onProgress(done, targets.size, "translating $langLabel $done/${targets.size}...")
         }
-        return result
+        jobs.awaitAll()
+        result
     }
 
     private fun callGoogleTranslate(sourceLang: String, text: String): String {
@@ -571,26 +623,27 @@ object NovelTranslator {
         resolvedLang: String,
         apiKey: String,
         model: String,
-        onProgress: (done: Int, total: Int, status: String) -> Unit
-    ): List<String> {
-        val total = blocks.size
+        onProgress: (done: Int, total: Int, status: String) -> Unit,
+        onPartialBlocks: (List<String>) -> Unit = {}
+    ): List<String> = coroutineScope {
         val result = blocks.toMutableList()
         val langName = displayName(resolvedLang)
+        val sl = if (resolvedLang == LANG_CHINESE) "zh-CN" else "ko"
 
         // Collect indices that actually need translation (skip images & pure English)
         val targets = blocks.indices.filter { i ->
             val t = blocks[i].trim()
             t.isNotBlank() && !(t.startsWith("[[IMG:") && t.endsWith("]]")) && containsCjkOrHangul(t)
         }
-        if (targets.isEmpty()) return result
+        if (targets.isEmpty()) return@coroutineScope result
 
-        // Group into ~18-paragraph / ~2600-char context chunks for coherent literary prose
+        // Larger batches (~32 paragraphs / ~4800 chars) so most chapters finish in 1 fast call
         val batches = mutableListOf<List<Pair<Int, String>>>()
         var current = mutableListOf<Pair<Int, String>>()
         var currentChars = 0
         for (idx in targets) {
             val text = blocks[idx].trim()
-            if (current.isNotEmpty() && (current.size >= 18 || currentChars + text.length > 2600)) {
+            if (current.isNotEmpty() && (current.size >= 32 || currentChars + text.length > 4800)) {
                 batches += current
                 current = mutableListOf()
                 currentChars = 0
@@ -600,38 +653,55 @@ object NovelTranslator {
         }
         if (current.isNotEmpty()) batches += current
 
-        var doneCount = 0
-        var prevContext = ""
-        for ((bIdx, batch) in batches.withIndex()) {
-            onProgress(doneCount, targets.size, "AI translating $langName (part ${bIdx + 1}/${batches.size})...")
-            val translatedMap = GeminiCoWriter.translateNovelBatch(
-                apiKey = apiKey,
-                model = model,
-                sourceLangName = langName,
-                numberedParagraphs = batch,
-                previousContext = prevContext
-            )
-            val contextLines = mutableListOf<String>()
-            for ((idx, original) in batch) {
-                val tr = translatedMap[idx]
-                if (!tr.isNullOrBlank()) {
-                    val polished = postProcessEnglish(tr)
-                    result[idx] = polished
-                    contextLines += polished
-                } else {
-                    // Fallback single line via offline ML Kit if Gemini skipped one index
-                    result[idx] = runCatching {
-                        if (isModelDownloaded(resolvedLang)) {
-                            val ml = translatorFor(resolvedLang).translate(preProcessSource(original, resolvedLang)).awaitResult()
-                            postProcessEnglish(ml)
-                        } else original
-                    }.getOrDefault(original)
+        onProgress(0, targets.size, "AI translating $langName (${batches.size} ${if (batches.size == 1) "part" else "parts"})...")
+        // Run up to 2 Gemini batches concurrently on long chapters with source-text lead-in context
+        val gate = Semaphore(2)
+        val writeMutex = Mutex()
+        val doneCount = AtomicInteger(0)
+
+        val jobs = batches.mapIndexed { bIdx, batch ->
+            val leadContext = if (bIdx > 0) {
+                batches[bIdx - 1].takeLast(2).joinToString("\n") { it.second }
+            } else ""
+            async(Dispatchers.IO) {
+                gate.withPermit {
+                    val translatedMap = GeminiCoWriter.translateNovelBatch(
+                        apiKey = apiKey,
+                        model = model,
+                        sourceLangName = langName,
+                        numberedParagraphs = batch,
+                        previousContext = leadContext
+                    )
+                    val resolvedPairs = batch.map { (idx, original) ->
+                        val tr = translatedMap[idx]
+                        val finalText = if (!tr.isNullOrBlank()) {
+                            postProcessEnglish(tr)
+                        } else {
+                            // Fallback cleanly to cloud NMT or offline ML Kit if Gemini skipped one index
+                            runCatching { postProcessEnglish(callGoogleTranslate(sl, original)) }
+                                .getOrElse {
+                                    runCatching {
+                                        if (isModelDownloaded(resolvedLang)) {
+                                            val ml = translatorFor(resolvedLang)
+                                                .translate(preProcessSource(original, resolvedLang))
+                                                .awaitResult()
+                                            postProcessEnglish(ml)
+                                        } else original
+                                    }.getOrDefault(original)
+                                }
+                        }
+                        idx to finalText
+                    }
+                    val done = doneCount.addAndGet(batch.size)
+                    writeMutex.withLock {
+                        resolvedPairs.forEach { (idx, text) -> result[idx] = text }
+                        onPartialBlocks(result.toList())
+                    }
+                    onProgress(done, targets.size, "AI translating $langName $done/${targets.size}...")
                 }
             }
-            prevContext = contextLines.takeLast(3).joinToString("\n")
-            doneCount += batch.size
-            onProgress(doneCount, targets.size, "AI translating $langName $doneCount/${targets.size}...")
         }
-        return result
+        jobs.awaitAll()
+        result
     }
 }

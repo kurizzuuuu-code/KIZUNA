@@ -25,6 +25,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -89,6 +90,16 @@ fun KizunaRoot(vm: KizunaViewModel) {
     val storage by vm.storage.collectAsStateWithLifecycle()
     val appUpdate by vm.appUpdate.collectAsStateWithLifecycle()
     val appUpdateProgress by vm.appUpdateProgress.collectAsStateWithLifecycle()
+    val installedExtensions by vm.installedExtensions.collectAsStateWithLifecycle()
+    val extensionSourceNames = remember(installedExtensions) {
+        buildMap {
+            installedExtensions.forEach { ext ->
+                ext.sources.forEach { src ->
+                    if (src.name.isNotBlank()) put(src.id, src.name)
+                }
+            }
+        }
+    }
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route
@@ -164,6 +175,9 @@ fun KizunaRoot(vm: KizunaViewModel) {
         nav.navigate("webview?url=$encUrl&title=$encTitle")
     }
 
+    CompositionLocalProvider(
+        com.kurizu.kizuna.ui.components.LocalExtensionSourceNames provides extensionSourceNames
+    ) {
     Box(Modifier.fillMaxSize()) {
         KizunaBackground(animate = !state.settings.reduceMotion) {
             Column(Modifier.fillMaxSize()) {
@@ -296,6 +310,11 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                     goTab("browse")
                                 },
                                 onOpenWebView = ::openWebView,
+                                onOpenManga = { targetId ->
+                                    if (targetId.isNotBlank() && targetId != backEntry.arguments?.getString("mangaId")) {
+                                        nav.navigate("detail/$targetId")
+                                    }
+                                },
                                 vm = vm
                             )
                         }
@@ -638,5 +657,6 @@ fun KizunaRoot(vm: KizunaViewModel) {
                 }
             }
         )
+    }
     }
 }

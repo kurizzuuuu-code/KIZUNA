@@ -25,6 +25,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -62,7 +65,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -791,7 +800,7 @@ fun MangaCard(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            "${manga.chapters.size} ch · ${sourceLabel(manga.source)}",
+                            "${manga.chapters.size} ch · ${rememberSourceLabel(manga.source)}",
                             fontFamily = SilkscreenFamily,
                             fontSize = 7.sp,
                             color = Lilac,
@@ -992,13 +1001,25 @@ fun KizunaTaskbar(
 
 // ------------------------------------------------------------------- helpers
 
-fun sourceLabel(source: String): String = when {
+val LocalExtensionSourceNames = staticCompositionLocalOf<Map<Long, String>> { emptyMap() }
+
+@Composable
+fun rememberSourceLabel(source: String): String =
+    sourceLabel(source, LocalExtensionSourceNames.current)
+
+fun sourceLabel(source: String, extensionNames: Map<Long, String> = emptyMap()): String = when {
     source == "studio" -> "my novel"
     source == "epub" -> "light novel"
-    source.startsWith("novel:") -> "${source.removePrefix("novel:")} · novel"
+    source.startsWith("novel:") -> {
+        com.kurizu.kizuna.data.NovelSourceRegistry.byId(source)?.name
+            ?: source.removePrefix("novel:")
+    }
     source == "local" -> "local file"
-    source == "mangadex" -> "mangadex"
-    source.startsWith("ext:") -> "extension"
+    source == "mangadex" -> "MangaDex"
+    source.startsWith("ext:") -> {
+        val sid = source.removePrefix("ext:").toLongOrNull()
+        sid?.let { extensionNames[it] }?.takeIf { it.isNotBlank() } ?: "extension"
+    }
     else -> source
 }
 
@@ -1020,5 +1041,112 @@ fun relativeTime(time: Long): String {
         diff < 86_400_000L -> "${diff / 3_600_000L}h ago"
         diff < 7 * 86_400_000L -> "${diff / 86_400_000L}d ago"
         else -> SimpleDateFormat("MMM d", Locale.US).format(Date(time))
+    }
+}
+
+/**
+ * Slim vertical fast-scroll slider overlaid on the right edge of long lists & grids.
+ * Supports both tap-to-jump and smooth dragging with a floating position bubble.
+ */
+@Composable
+fun VerticalFastScroller(
+    fraction: Float,
+    visible: Boolean,
+    bubbleLabel: String? = null,
+    onFractionChange: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (!visible) return
+    val palette = LocalKizunaPalette.current
+    val density = LocalDensity.current
+    var dragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableStateOf(fraction.coerceIn(0f, 1f)) }
+    val latestOnChange by rememberUpdatedState(onFractionChange)
+    val activeFraction = (if (dragging) dragFraction else fraction).coerceIn(0f, 1f)
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxHeight()
+            .padding(top = 12.dp, bottom = 24.dp, end = 2.dp)
+            .width(30.dp)
+    ) {
+        val trackHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+        val thumbHeightDp = 48.dp
+        val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
+        val usablePx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
+        val thumbOffsetY = (usablePx * activeFraction).roundToInt()
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(usablePx, thumbHeightPx) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        dragging = true
+                        val f0 = ((down.position.y - thumbHeightPx / 2f) / usablePx).coerceIn(0f, 1f)
+                        dragFraction = f0
+                        latestOnChange(f0)
+                        down.consume()
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull() ?: break
+                            if (!change.pressed) break
+                            val f = ((change.position.y - thumbHeightPx / 2f) / usablePx).coerceIn(0f, 1f)
+                            dragFraction = f
+                            latestOnChange(f)
+                            change.consume()
+                        }
+                        dragging = false
+                    }
+                }
+        ) {
+            // Subtle vertical track rail
+            Box(
+                Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 4.dp)
+                    .fillMaxHeight()
+                    .width(if (dragging) 5.dp else 3.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(palette.border.copy(alpha = if (dragging) 0.42f else 0.22f))
+            )
+
+            // Draggable pixel thumb handle
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .offset { IntOffset(x = 0, y = thumbOffsetY) }
+                    .padding(end = 2.dp)
+                    .width(if (dragging) 10.dp else 7.dp)
+                    .height(thumbHeightDp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (dragging) PinkHot else LocalAccent.current.copy(alpha = 0.88f))
+                    .border(1.5.dp, Ink, RoundedCornerShape(6.dp))
+            )
+        }
+
+        // Floating indicator pill while dragging
+        if (dragging && !bubbleLabel.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset { IntOffset(x = with(density) { (-34).dp.roundToPx() }, y = thumbOffsetY + with(density) { 8.dp.roundToPx() }) }
+                    .widthIn(min = 56.dp, max = 140.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.cardBg)
+                    .border(2.dp, Ink, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    bubbleLabel,
+                    fontFamily = SilkscreenFamily,
+                    fontSize = 8.sp,
+                    color = palette.cardText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }

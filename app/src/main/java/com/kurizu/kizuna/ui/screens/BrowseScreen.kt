@@ -233,6 +233,7 @@ private fun SourceList(
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var mediaFilter by rememberSaveable { mutableStateOf("all") } // "all" | "manga" | "novels"
+    var searchScope by rememberSaveable { mutableStateOf("all") } // "all" | "pinned"
     var langFilter by rememberSaveable { mutableStateOf("en") }
     var hideEmptyGlobal by rememberSaveable { mutableStateOf(false) }
     var selectedGlobal by remember { mutableStateOf<Pair<com.kurizu.kizuna.SourceSearchResult, RemoteManga>?>(null) }
@@ -295,7 +296,7 @@ private fun SourceList(
         listOf("en", "all") + top.filterNot { it == "en" }
     }
 
-    val visible = remember(entries, query, mediaFilter, langFilter, pinned) {
+    val visible = remember(entries, query, mediaFilter, searchScope, langFilter, pinned) {
         entries
             .filter { entry ->
                 val isNovelEntry = entry.badge == "light novel"
@@ -304,6 +305,7 @@ private fun SourceList(
                     "novels" -> isNovelEntry
                     else -> true
                 }
+                val matchesScope = searchScope != "pinned" || entry.id in pinned
                 val matchesLang = when {
                     query.isNotBlank() -> true
                     langFilter == "all" -> true
@@ -316,7 +318,7 @@ private fun SourceList(
                     entry.name.contains(query, ignoreCase = true) ||
                     entry.subtitle.contains(query, ignoreCase = true) ||
                     entry.language.contains(query, ignoreCase = true)
-                matchesMedia && matchesLang && matchesQuery
+                matchesMedia && matchesScope && matchesLang && matchesQuery
             }
             .sortedWith(
                 compareByDescending<SourceEntry> { it.id in pinned }
@@ -339,40 +341,62 @@ private fun SourceList(
         searchableOnline.filter { it.id in pinned }
     }
 
-    val searchTargets = remember(searchableOnline, pinnedOnline, langFilter) {
-        val base = if (pinnedOnline.isNotEmpty()) {
-            pinnedOnline
-        } else {
-            searchableOnline.filter { entry ->
+    val allOnlineTargets = remember(searchableOnline, langFilter, pinned) {
+        searchableOnline
+            .filter { entry ->
                 when (langFilter) {
                     "all" -> true
-                    else -> entry.badge == "built-in" ||
+                    else -> entry.id in pinned ||
+                        entry.badge == "built-in" ||
                         entry.badge == "light novel" ||
                         entry.language.equals(langFilter, ignoreCase = true) ||
                         entry.language.equals("all", ignoreCase = true)
                 }
             }
-        }
-        base.map { Triple(it.id, it.name, it.language) }
+            .sortedWith(
+                compareByDescending<SourceEntry> { it.id in pinned }
+                    .thenBy { it.name.lowercase() }
+            )
+            .map { Triple(it.id, it.name, it.language) }
     }
 
-    fun submitGlobalSearch() {
+    val pinnedTargets = remember(pinnedOnline) {
+        pinnedOnline
+            .sortedBy { it.name.lowercase() }
+            .map { Triple(it.id, it.name, it.language) }
+    }
+
+    val searchTargets = remember(searchScope, allOnlineTargets, pinnedTargets) {
+        if (searchScope == "pinned" && pinnedTargets.isNotEmpty()) pinnedTargets else allOnlineTargets
+    }
+
+    fun submitGlobalSearch(scopeOverride: String = searchScope) {
         val trimmed = query.trim()
         if (trimmed.isBlank()) {
             vm.clearGlobalSearch()
         } else {
-            vm.globalSearch(trimmed, searchTargets, usingPinned = pinnedOnline.isNotEmpty())
+            val usePinned = scopeOverride == "pinned" && pinnedTargets.isNotEmpty()
+            val targets = if (usePinned) pinnedTargets else allOnlineTargets
+            vm.globalSearch(trimmed, targets, usingPinned = usePinned)
         }
     }
 
-    val globalMatches = remember(globalSearch.results, mediaFilter) {
-        globalSearch.results.filter { res ->
-            res.items.isNotEmpty() && when (mediaFilter) {
-                "manga" -> !res.sourceId.startsWith("novel:")
-                "novels" -> res.sourceId.startsWith("novel:")
-                else -> true
+    val globalMatches = remember(globalSearch.results, mediaFilter, searchScope, pinned) {
+        globalSearch.results
+            .filter { res ->
+                res.items.isNotEmpty() &&
+                    (searchScope != "pinned" || res.sourceId in pinned) &&
+                    when (mediaFilter) {
+                        "manga" -> !res.sourceId.startsWith("novel:")
+                        "novels" -> res.sourceId.startsWith("novel:")
+                        else -> true
+                    }
             }
-        }
+            .sortedWith(
+                compareByDescending<com.kurizu.kizuna.SourceSearchResult> { it.sourceId in pinned }
+                    .thenByDescending { it.items.size }
+                    .thenBy { it.sourceName.lowercase() }
+            )
     }
 
     LaunchedEffect(hideEmptyGlobal, globalMatches) {
@@ -419,10 +443,10 @@ private fun SourceList(
                         query = it
                         if (it.isBlank() && globalSearch.active) vm.clearGlobalSearch()
                     },
-                    placeholder = if (pinnedOnline.isNotEmpty()) {
-                        "search ${pinnedOnline.size} pinned source${if (pinnedOnline.size == 1) "" else "s"}..."
+                    placeholder = if (searchScope == "pinned" && pinnedTargets.isNotEmpty()) {
+                        "search ${pinnedTargets.size} pinned source${if (pinnedTargets.size == 1) "" else "s"}..."
                     } else {
-                        "search manga across all sources..."
+                        "search across ${allOnlineTargets.size} sources..."
                     },
                     leadingIcon = Icons.Default.Search,
                     modifier = Modifier.weight(1f),
@@ -484,20 +508,33 @@ private fun SourceList(
             }
 
             Row(
-                Modifier.fillMaxWidth(),
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    if (pinnedOnline.isNotEmpty()) {
-                        "★ search uses ${pinnedOnline.size} pinned source${if (pinnedOnline.size == 1) "" else "s"} only"
-                    } else {
-                        "no pinned sources · search scans ${searchTargets.size} sources"
-                    },
-                    fontFamily = SilkscreenFamily,
-                    fontSize = 7.sp,
-                    color = Lilac,
-                    modifier = Modifier.weight(1f)
+                KizunaChip(
+                    text = "all (${allOnlineTargets.size})",
+                    selected = searchScope == "all",
+                    onClick = {
+                        searchScope = "all"
+                        if (globalSearch.active && globalSearch.usingPinned) {
+                            submitGlobalSearch("all")
+                        }
+                    }
+                )
+                KizunaChip(
+                    text = "pinned (${pinnedTargets.size})",
+                    selected = searchScope == "pinned",
+                    onClick = {
+                        searchScope = "pinned"
+                        if (globalSearch.active && !globalSearch.usingPinned && pinnedTargets.isNotEmpty()) {
+                            // If all sources were already scanned, filtering happens instantly;
+                            // if still scanning, focus directly on pinned sources for speed.
+                            if (globalSearch.searching) submitGlobalSearch("pinned")
+                        }
+                    }
                 )
                 if (globalSearch.active) {
                     KizunaChip(
@@ -510,7 +547,10 @@ private fun SourceList(
                     KizunaChip(
                         text = "clear pins",
                         selected = false,
-                        onClick = { vm.clearPinnedSources() }
+                        onClick = {
+                            vm.clearPinnedSources()
+                            searchScope = "all"
+                        }
                     )
                 }
             }
@@ -597,6 +637,7 @@ private fun SourceList(
                 }
                 if (filteredItems.isNotEmpty()) {
                 Column(Modifier.fillMaxWidth()) {
+                    val isPinned = res.sourceId in pinned
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -604,6 +645,15 @@ private fun SourceList(
                             .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Icon(
+                            imageVector = if (isPinned) Icons.Default.Star else Icons.Default.StarBorder,
+                            contentDescription = if (isPinned) "Unpin source" else "Pin source",
+                            tint = if (isPinned) LocalAccent.current else Lilac,
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clickable { vm.togglePinSource(res.sourceId) }
+                        )
+                        Spacer(Modifier.width(6.dp))
                         Text(
                             res.sourceName,
                             fontFamily = ChangoFamily,
@@ -2242,7 +2292,7 @@ private fun RemoteCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RemoteDetailDialog(
+internal fun RemoteDetailDialog(
     item: RemoteManga,
     sourceId: String,
     badge: String,
@@ -2551,7 +2601,7 @@ private fun RemoteDetailDialog(
 }
 
 @Composable
-private fun AddToShelfCategoryDialog(
+internal fun AddToShelfCategoryDialog(
     titleLabel: String,
     categories: List<Category>,
     suggestManga: Boolean,

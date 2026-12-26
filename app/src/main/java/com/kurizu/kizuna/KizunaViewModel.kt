@@ -858,27 +858,42 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun refreshExtensionInternal(manga: Manga): Int {
         val sourceId = manga.source.removePrefix("ext:").toLongOrNull() ?: return 0
         val source = extensionManager.sourceById(sourceId) ?: return 0
+        val httpSource = source as? eu.kanade.tachiyomi.source.online.HttpSource
         val smanga = eu.kanade.tachiyomi.source.model.SManga.create().apply {
             url = manga.remoteId ?: ""
             title = manga.title
+            thumbnail_url = manga.cover.takeIf { it.isNotBlank() }
         }
-        val update = withContext(Dispatchers.IO) { source.getMangaUpdate(smanga, emptyList(), false, true) }
+        // Fetch both details & chapters so extensions that rotate manga URLs/slugs (Asura, Madara/Aqua, etc.)
+        // update remoteId and metadata alongside the refreshed chapter list.
+        val update = withContext(Dispatchers.IO) { source.getMangaUpdate(smanga, emptyList(), true, true) }
         if (update.chapters.isEmpty()) return 0
         val latest = state.value.library.firstOrNull { it.id == manga.id } ?: manga
         val incoming = update.chapters.map { sch ->
             Chapter(
                 id = "ext-${source.id}-${sch.url.hashCode().toUInt()}",
-                title = sch.name,
+                title = sch.name.ifBlank { "Chapter" },
                 number = chapterNumberFor(sch, ""),
                 pages = emptyList(),
                 pageCountHint = 0,
                 remoteId = sch.url,
-                addedAt = normalizeDate(sch.date_upload)
+                addedAt = normalizeDate(sch.date_upload),
+                scanlator = sch.scanlator.orEmpty()
             )
         }
         val (finalChapters, addedCount) = com.kurizu.kizuna.data.mergeRemoteChapters(latest.chapters, incoming)
+        val refreshedRemoteId = update.manga.url.takeIf { it.isNotBlank() } ?: latest.remoteId
+        val refreshedCover = update.manga.thumbnail_url?.takeIf { it.isNotBlank() }?.let {
+            absoluteUrl(httpSource?.baseUrl.orEmpty(), it)
+        }?.takeIf { it.isNotBlank() } ?: latest.cover
+        val refreshedTags = update.manga.getGenres()?.takeIf { it.isNotEmpty() } ?: latest.tags
         repo.replaceManga(
             latest.copy(
+                remoteId = refreshedRemoteId,
+                cover = refreshedCover,
+                tags = refreshedTags,
+                description = update.manga.description?.takeIf { it.isNotBlank() } ?: latest.description,
+                author = update.manga.author?.takeIf { it.isNotBlank() } ?: latest.author,
                 chapters = finalChapters,
                 latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: latest.latestAt
             )
@@ -1536,31 +1551,62 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             url = chapter.remoteId ?: ""
             name = chapter.title
             chapter_number = chapter.number.toFloatOrNull() ?: -1f
+            date_upload = chapter.addedAt
+            scanlator = chapter.scanlator.takeIf { it.isNotBlank() }
         }
         var pageList = runCatching { source.getPageList(schapter) }.getOrElse { firstErr ->
             android.util.Log.w("KizunaExt", "getPageList failed for ${manga.title} / ${chapter.title}: ${firstErr.message}", firstErr)
             val msg = firstErr.message.orEmpty()
             val shouldRefresh = msg.contains("refresh", ignoreCase = true) ||
                 msg.contains("404", ignoreCase = true) ||
-                msg.contains("chapter", ignoreCase = true)
+                msg.contains("chapter", ignoreCase = true) ||
+                msg.contains("expired", ignoreCase = true) ||
+                msg.contains("token", ignoreCase = true)
             if (shouldRefresh) {
-                runCatching { refreshExtensionInternal(manga) }
-                val refreshedManga = state.value.library.firstOrNull { it.id == manga.id }
-                val targetNum = chapter.number.ifBlank { com.kurizu.kizuna.data.extractChapterNumber(chapter.title).orEmpty() }
-                val refreshedChapter = refreshedManga?.chapters?.firstOrNull { c ->
-                    c.id == chapter.id ||
-                        (targetNum.isNotBlank() && c.number.equals(targetNum, ignoreCase = true)) ||
-                        c.title.equals(chapter.title, ignoreCase = true)
-                }
-                if (refreshedChapter != null && refreshedChapter.remoteId != null && refreshedChapter.remoteId != chapter.remoteId) {
-                    val retryChapter = eu.kanade.tachiyomi.source.model.SChapter.create().apply {
-                        url = refreshedChapter.remoteId
-                        name = refreshedChapter.title
-                        chapter_number = refreshedChapter.number.toFloatOrNull() ?: -1f
+                // Fetch fresh chapter list directly from the source (works for BOTH shelf manga & preview manga!)
+                val freshUpdate = runCatching {
+                    withContext(Dispatchers.IO) { source.getMangaUpdate(smanga, emptyList(), true, true) }
+                }.getOrNull()
+                if (freshUpdate != null && freshUpdate.chapters.isNotEmpty()) {
+                    // Also persist refreshed chapters if this manga is on the shelf
+                    if (state.value.library.any { it.id == manga.id }) {
+                        runCatching {
+                            val latest = state.value.library.firstOrNull { it.id == manga.id } ?: manga
+                            val incoming = freshUpdate.chapters.map { sch ->
+                                Chapter(
+                                    id = "ext-${source.id}-${sch.url.hashCode().toUInt()}",
+                                    title = sch.name.ifBlank { "Chapter" },
+                                    number = chapterNumberFor(sch, ""),
+                                    pages = emptyList(),
+                                    pageCountHint = 0,
+                                    remoteId = sch.url,
+                                    addedAt = normalizeDate(sch.date_upload),
+                                    scanlator = sch.scanlator.orEmpty()
+                                )
+                            }
+                            val (finalChapters, _) = com.kurizu.kizuna.data.mergeRemoteChapters(latest.chapters, incoming)
+                            repo.replaceManga(
+                                latest.copy(
+                                    remoteId = freshUpdate.manga.url.takeIf { it.isNotBlank() } ?: latest.remoteId,
+                                    chapters = finalChapters,
+                                    latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: latest.latestAt
+                                )
+                            )
+                        }
                     }
-                    runCatching { source.getPageList(retryChapter) }.getOrElse { retryErr ->
-                        android.util.Log.w("KizunaExt", "getPageList retry failed: ${retryErr.message}", retryErr)
-                        return Result.failure(IOException(retryErr.message ?: "Failed to load pages."))
+                    val targetNum = chapter.number.ifBlank { com.kurizu.kizuna.data.extractChapterNumber(chapter.title).orEmpty() }
+                    val matchedFresh = freshUpdate.chapters.firstOrNull { sch ->
+                        sch.url == chapter.remoteId ||
+                            sch.name.equals(chapter.title, ignoreCase = true) ||
+                            (targetNum.isNotBlank() && chapterNumberFor(sch, "").equals(targetNum, ignoreCase = true))
+                    }
+                    if (matchedFresh != null) {
+                        runCatching { source.getPageList(matchedFresh) }.getOrElse { retryErr ->
+                            android.util.Log.w("KizunaExt", "getPageList retry failed: ${retryErr.message}", retryErr)
+                            return Result.failure(IOException(retryErr.message ?: "Failed to load pages."))
+                        }
+                    } else {
+                        return Result.failure(IOException(firstErr.message ?: "Failed to load pages."))
                     }
                 } else {
                     return Result.failure(IOException(firstErr.message ?: "Failed to load pages."))
@@ -2129,7 +2175,9 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                                             val (filters, matchedTag) = if (isTagSearch) {
                                                 buildExtensionFilters(source, sort = "popular", tag = query)
                                             } else {
-                                                FilterList() to false
+                                                // Mihon always passes source.getFilterList() so Madara (Aqua Manga, etc.)
+                                                // and theme extensions receive their default filter state.
+                                                runCatching { source.getFilterList() }.getOrElse { FilterList() } to false
                                             }
                                             val searchQuery = if (isTagSearch && matchedTag) "" else query
                                             val page = source.getSearchManga(1, searchQuery, filters)
@@ -2150,6 +2198,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                                     },
                                     onFailure = { err ->
                                         if (err is kotlinx.coroutines.CancellationException) throw err
+                                        android.util.Log.w("KizunaExt", "globalSearch failed for $sourceName ($sourceId): ${err.message}", err)
                                         SourceSearchResult(
                                             sourceId = sourceId,
                                             sourceName = sourceName,
@@ -2552,27 +2601,38 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         val cat = source as? eu.kanade.tachiyomi.source.CatalogueSource ?: return FilterList() to false
         val filters = runCatching { cat.getFilterList() }.getOrElse { return FilterList() to false }
         var matchedTag = false
-        val targetTag = tag?.trim()?.lowercase().orEmpty()
+        val rawTag = tag?.trim().orEmpty()
+        val targetTag = rawTag.lowercase()
+        val targetNorm = if (rawTag.isNotEmpty()) {
+            com.kurizu.kizuna.data.RecommendationEngine.normalizeTag(rawTag)
+        } else ""
+
+        fun tagMatches(candidate: String): Boolean {
+            if (targetTag.isEmpty()) return false
+            val candClean = candidate.trim()
+            if (candClean.equals(targetTag, ignoreCase = true)) return true
+            return com.kurizu.kizuna.data.RecommendationEngine.normalizeTag(candClean) == targetNorm
+        }
 
         fun visit(items: List<*>) {
             for (f in items) {
                 when (f) {
                     is eu.kanade.tachiyomi.source.model.Filter.Group<*> -> visit(f.state)
                     is eu.kanade.tachiyomi.source.model.Filter.CheckBox -> {
-                        if (targetTag.isNotEmpty() && f.name.trim().equals(targetTag, ignoreCase = true)) {
+                        if (tagMatches(f.name)) {
                             f.state = true
                             matchedTag = true
                         }
                     }
                     is eu.kanade.tachiyomi.source.model.Filter.TriState -> {
-                        if (targetTag.isNotEmpty() && f.name.trim().equals(targetTag, ignoreCase = true)) {
+                        if (tagMatches(f.name)) {
                             f.state = eu.kanade.tachiyomi.source.model.Filter.TriState.STATE_INCLUDE
                             matchedTag = true
                         }
                     }
                     is eu.kanade.tachiyomi.source.model.Filter.Select<*> -> {
                         if (targetTag.isNotEmpty()) {
-                            val idx = f.values.indexOfFirst { it.toString().trim().equals(targetTag, ignoreCase = true) }
+                            val idx = f.values.indexOfFirst { tagMatches(it.toString()) }
                             if (idx >= 0) {
                                 f.state = idx
                                 matchedTag = true
@@ -3301,7 +3361,8 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                                         val sid = srcId.removePrefix("ext:").toLongOrNull() ?: return@withTimeout emptyList()
                                         val src = extensionManager.sourceById(sid) ?: return@withTimeout emptyList()
                                         val base = (src as? eu.kanade.tachiyomi.source.online.HttpSource)?.baseUrl.orEmpty()
-                                        val page = src.getSearchManga(1, cleanQuery, FilterList())
+                                        val defaultFilters = runCatching { src.getFilterList() }.getOrElse { FilterList() }
+                                        val page = src.getSearchManga(1, cleanQuery, defaultFilters)
                                         cacheExtensionManga(src, page.mangas)
                                         page.mangas.map { it.toRemoteManga(base) }
                                     }
@@ -3578,6 +3639,179 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             msg.isBlank() -> "Something glitched. Try again?"
             else -> msg
         }
+    }
+
+    private val similarOnlineCache = java.util.concurrent.ConcurrentHashMap<String, List<com.kurizu.kizuna.data.RemoteRecommendation>>()
+
+    /**
+     * Fetches similar-genre recommendations online using the current manga/novel's own source:
+     * - `ext:<id>` -> queries THAT installed Mihon extension by matching its genre filters (or genre/popular fallback on that same extension).
+     * - `novel:<id>` -> queries THAT built-in novel source first.
+     * - `epub` / `studio` -> queries built-in novel sources.
+     * - `mangadex` / `local` / `demo` -> queries MangaDex by shared genre tags.
+     */
+    suspend fun fetchSimilarOnline(
+        manga: Manga,
+        forceRefresh: Boolean = false
+    ): List<com.kurizu.kizuna.data.RemoteRecommendation> = withContext(Dispatchers.IO) {
+        val genres = com.kurizu.kizuna.data.RecommendationEngine.extractGenres(manga)
+        val cacheKey = "${manga.id}|${manga.source}|${genres.take(3).joinToString(",")}|${state.value.settings.showNsfw}"
+        if (!forceRefresh) {
+            similarOnlineCache[cacheKey]?.let { cached ->
+                val shelfTitles = state.value.library.map { com.kurizu.kizuna.data.RecommendationEngine.normalizeTitleKey(it.title) }.toSet()
+                val shelfRemoteIds = state.value.library.mapNotNull { it.remoteId }.toSet()
+                return@withContext cached.filter { rec ->
+                    rec.item.id !in shelfRemoteIds &&
+                        com.kurizu.kizuna.data.RecommendationEngine.normalizeTitleKey(rec.item.title) !in shelfTitles
+                }
+            }
+        }
+
+        val shelfTitleKeys = state.value.library
+            .map { com.kurizu.kizuna.data.RecommendationEngine.normalizeTitleKey(it.title) }
+            .toMutableSet()
+        shelfTitleKeys += com.kurizu.kizuna.data.RecommendationEngine.normalizeTitleKey(manga.title)
+        val shelfRemoteIds = state.value.library.mapNotNull { it.remoteId }.toMutableSet()
+        manga.remoteId?.let { shelfRemoteIds += it }
+
+        val isNovel = com.kurizu.kizuna.data.RecommendationEngine.isNovel(manga)
+        val picked = mutableListOf<com.kurizu.kizuna.data.RemoteRecommendation>()
+        val seenKeys = HashSet<String>()
+
+        fun accept(item: RemoteManga, sourceId: String, sourceName: String, matchedGenre: String) {
+            if (item.title.isBlank() || item.id in shelfRemoteIds) return
+            val titleKey = com.kurizu.kizuna.data.RecommendationEngine.normalizeTitleKey(item.title)
+            if (titleKey.isBlank() || titleKey in shelfTitleKeys || !seenKeys.add(titleKey)) return
+            picked += com.kurizu.kizuna.data.RemoteRecommendation(
+                item = item,
+                sourceId = sourceId,
+                sourceName = sourceName,
+                matchedGenre = matchedGenre
+            )
+        }
+
+        when {
+            manga.source.startsWith("ext:") -> {
+                val sid = manga.source.removePrefix("ext:").toLongOrNull()
+                val source = sid?.let { extensionManager.sourceById(it) }
+                if (source != null) {
+                    val baseUrl = (source as? eu.kanade.tachiyomi.source.online.HttpSource)?.baseUrl.orEmpty()
+                    val queryGenres = genres.ifEmpty { listOf("Action", "Fantasy") }.take(3)
+
+                    // 1. Try matching real genre filters on this exact extension
+                    for (genre in queryGenres) {
+                        if (picked.size >= 12) break
+                        val (filters, matchedTag) = buildExtensionFilters(source, sort = "popular", tag = genre)
+                        if (!matchedTag) continue
+                        val page = runCatching {
+                            kotlinx.coroutines.withTimeout(10_000L) {
+                                source.getSearchManga(1, "", filters)
+                            }
+                        }.getOrNull()
+                        if (page != null && page.mangas.isNotEmpty()) {
+                            cacheExtensionManga(source, page.mangas)
+                            page.mangas.map { it.toRemoteManga(baseUrl) }
+                                .forEach { accept(it, manga.source, source.name, genre) }
+                        }
+                    }
+
+                    // 2. If extension doesn't expose matching genre filters, try genre keyword search on this extension
+                    if (picked.size < 6) {
+                        for (genre in queryGenres.take(2)) {
+                            if (picked.size >= 12) break
+                            val defaultFilters = runCatching { source.getFilterList() }.getOrElse { FilterList() }
+                            val page = runCatching {
+                                kotlinx.coroutines.withTimeout(8_000L) {
+                                    source.getSearchManga(1, genre, defaultFilters)
+                                }
+                            }.getOrNull()
+                            if (page != null && page.mangas.isNotEmpty()) {
+                                cacheExtensionManga(source, page.mangas)
+                                page.mangas.map { it.toRemoteManga(baseUrl) }
+                                    .forEach { accept(it, manga.source, source.name, genre) }
+                            }
+                        }
+                    }
+
+                    // 3. Fallback on the SAME extension: same author or popular titles from this extension
+                    if (picked.size < 4) {
+                        val authorQuery = manga.author.trim()
+                        if (authorQuery.length >= 2 && !authorQuery.equals("unknown", ignoreCase = true)) {
+                            val defaultFilters = runCatching { source.getFilterList() }.getOrElse { FilterList() }
+                            val byAuthor = runCatching {
+                                kotlinx.coroutines.withTimeout(8_000L) {
+                                    source.getSearchManga(1, authorQuery, defaultFilters)
+                                }
+                            }.getOrNull()
+                            if (byAuthor != null && byAuthor.mangas.isNotEmpty()) {
+                                cacheExtensionManga(source, byAuthor.mangas)
+                                byAuthor.mangas.map { it.toRemoteManga(baseUrl) }
+                                    .forEach { accept(it, manga.source, source.name, "author") }
+                            }
+                        }
+                    }
+                    if (picked.size < 4) {
+                        val pop = runCatching {
+                            kotlinx.coroutines.withTimeout(8_000L) {
+                                source.getPopularManga(1)
+                            }
+                        }.getOrNull()
+                        if (pop != null && pop.mangas.isNotEmpty()) {
+                            cacheExtensionManga(source, pop.mangas)
+                            pop.mangas.map { it.toRemoteManga(baseUrl) }
+                                .forEach { accept(it, manga.source, source.name, queryGenres.firstOrNull() ?: "popular") }
+                        }
+                    }
+                }
+            }
+            isNovel -> {
+                val ownSource = if (manga.source.startsWith("novel:")) {
+                    NovelSourceRegistry.byId(manga.source)
+                } else null
+                val preferredSources = if (ownSource != null) {
+                    listOf(ownSource)
+                } else {
+                    listOf("novel:novelbin", "novel:readnovelfull", "novel:freewebnovel", "novel:wuxiabox")
+                        .mapNotNull { NovelSourceRegistry.byId(it) }
+                }
+                val queryGenres = genres.ifEmpty { listOf("Fantasy", "Action") }.take(2)
+                for (genre in queryGenres) {
+                    if (picked.size >= 12) break
+                    for (src in preferredSources) {
+                        if (picked.size >= 12) break
+                        val items = runCatching {
+                            kotlinx.coroutines.withTimeout(8_000L) {
+                                val byTag = src.browse("popular", "", genre, 1).first
+                                if (byTag.isNotEmpty()) byTag else src.browse("popular", genre, null, 1).first
+                            }
+                        }.getOrDefault(emptyList())
+                        items.forEach { accept(it, src.id, src.name, genre) }
+                        if (items.size >= 6) break
+                    }
+                }
+            }
+            else -> {
+                val queryGenres = genres.ifEmpty { listOf("Action", "Fantasy") }.take(3)
+                val mdItems = runCatching {
+                    kotlinx.coroutines.withTimeout(10_000L) {
+                        api.browseByTags(queryGenres, includeNsfw = state.value.settings.showNsfw, limit = 20)
+                    }
+                }.getOrDefault(emptyList())
+                val targetGenreNorms = queryGenres.map { com.kurizu.kizuna.data.RecommendationEngine.normalizeTag(it) }.toSet()
+                mdItems.forEach { item ->
+                    val matched = item.tags.firstOrNull {
+                        com.kurizu.kizuna.data.RecommendationEngine.normalizeTag(it) in targetGenreNorms
+                    } ?: queryGenres.first()
+                    accept(item, "mangadex", "MangaDex", matched)
+                }
+            }
+        }
+
+        val finalList = picked.take(12)
+        if (finalList.isNotEmpty()) {
+            similarOnlineCache[cacheKey] = finalList
+        }
+        finalList
     }
 
     fun formatBytes(bytes: Long): String {

@@ -236,11 +236,16 @@ fun NovelReaderScreen(
     var translatedByChapter by remember(manga.id, settings.novelTranslateSource, settings.novelTranslateMode) {
         mutableStateOf<Map<String, Pair<String, List<String>>>>(emptyMap())
     }
+    var completedTranslationIds by remember(manga.id, settings.novelTranslateSource, settings.novelTranslateMode) {
+        mutableStateOf<Set<String>>(emptySet())
+    }
+    var activeChapterId by remember(chapter.id) { mutableStateOf(chapter.id) }
     var translateStatus by remember { mutableStateOf<String?>(null) }
+    var prefetchStatus by remember { mutableStateOf<String?>(null) }
     var translateError by remember { mutableStateOf<String?>(null) }
     var translateRetryTick by remember { mutableIntStateOf(0) }
 
-    // Translate any loaded chapters (Korean / Chinese -> English) when enabled
+    // Translate any loaded chapters (Korean / Chinese -> English) with live progressive batch updates
     LaunchedEffect(
         loadedChapters,
         settings.novelTranslateEnabled,
@@ -251,11 +256,12 @@ fun NovelReaderScreen(
     ) {
         if (!settings.novelTranslateEnabled) {
             translateStatus = null
+            prefetchStatus = null
             translateError = null
             return@LaunchedEffect
         }
         translateError = null
-        val pending = loadedChapters.filter { it.chapter.id !in translatedByChapter }
+        val pending = loadedChapters.filter { it.chapter.id !in completedTranslationIds }
         for (loaded in pending) {
             val res = runCatching {
                 NovelTranslator.translateChapter(
@@ -267,17 +273,119 @@ fun NovelReaderScreen(
                     mode = settings.novelTranslateMode,
                     geminiApiKey = settings.geminiApiKey,
                     geminiModel = settings.geminiModel,
-                    onProgress = { _, _, status -> translateStatus = status }
+                    onProgress = { _, _, status -> translateStatus = status },
+                    onPartialResult = { partial ->
+                        translatedByChapter = translatedByChapter + (loaded.chapter.id to partial)
+                    }
                 )
             }
             res.onSuccess { pair ->
                 translatedByChapter = translatedByChapter + (loaded.chapter.id to pair)
+                completedTranslationIds = completedTranslationIds + loaded.chapter.id
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
                 translateError = err.message ?: "Translation failed."
             }
         }
         translateStatus = null
+    }
+
+    // Continuous background lookahead: while reading, pre-translate the next 2–3 upcoming chapters
+    // so scrolling or turning into the next chapter displays translated English instantly.
+    LaunchedEffect(
+        activeChapterId,
+        loadedChapters.size,
+        completedTranslationIds.size,
+        settings.novelTranslateEnabled,
+        settings.novelTranslateSource,
+        settings.novelTranslateMode,
+        settings.geminiApiKey,
+        translateRetryTick
+    ) {
+        if (!settings.novelTranslateEnabled || loadedChapters.isEmpty()) {
+            prefetchStatus = null
+            return@LaunchedEffect
+        }
+        // Wait until all currently visible chapters finish translating first
+        if (loadedChapters.any { it.chapter.id !in completedTranslationIds }) return@LaunchedEffect
+
+        val effMode = NovelTranslator.effectiveMode(
+            settings.novelTranslateMode,
+            settings.geminiApiKey.isNotBlank()
+        )
+        val lookaheadCount = if (effMode == NovelTranslator.MODE_ONLINE) 3 else 2
+        val activeIdx = readingChapters.indexOfFirst { it.id == activeChapterId }
+        val lastLoadedIdx = readingChapters.indexOfFirst { it.id == loadedChapters.lastOrNull()?.chapter?.id }
+        val anchorIdx = maxOf(activeIdx, lastLoadedIdx)
+        if (anchorIdx < 0) return@LaunchedEffect
+
+        val upcoming = (1..lookaheadCount).mapNotNull { offset ->
+            readingChapters.getOrNull(anchorIdx + offset)
+        }
+        if (upcoming.isEmpty()) {
+            prefetchStatus = null
+            return@LaunchedEffect
+        }
+
+        val downloadedOfflinePacks = if (effMode == NovelTranslator.MODE_OFFLINE) {
+            NovelTranslator.downloadedModels()
+        } else emptySet()
+
+        var readyCount = 0
+        for (nextCh in upcoming) {
+            val alreadyInMemory = nextCh.id in completedTranslationIds
+            val alreadyOnDisk = alreadyInMemory || NovelTranslator.hasCachedTranslation(
+                context = context,
+                mangaId = manga.id,
+                chapterId = nextCh.id,
+                requestedLang = settings.novelTranslateSource,
+                mode = settings.novelTranslateMode,
+                hasGeminiKey = settings.geminiApiKey.isNotBlank()
+            )
+            if (alreadyOnDisk) {
+                readyCount++
+                prefetchStatus = "next $readyCount ${if (readyCount == 1) "chapter" else "chapters"} translated & ready"
+                continue
+            }
+
+            if (effMode == NovelTranslator.MODE_OFFLINE && downloadedOfflinePacks.isEmpty()) {
+                break
+            }
+
+            prefetchStatus = "pre-translating ${nextCh.title.take(28)}..."
+            val blocks = vm.novelParagraphsFor(manga.id, nextCh.id).getOrNull()
+            if (blocks.isNullOrEmpty()) continue
+
+            if (effMode == NovelTranslator.MODE_OFFLINE) {
+                val neededLang = if (settings.novelTranslateSource == NovelTranslator.LANG_AUTO) {
+                    NovelTranslator.detectLanguage(blocks)
+                } else settings.novelTranslateSource
+                if (neededLang != null && neededLang !in downloadedOfflinePacks) continue
+            }
+
+            val trResult = runCatching {
+                NovelTranslator.translateChapter(
+                    context = context,
+                    mangaId = manga.id,
+                    chapterId = nextCh.id,
+                    blocks = blocks,
+                    requestedLang = settings.novelTranslateSource,
+                    mode = settings.novelTranslateMode,
+                    geminiApiKey = settings.geminiApiKey,
+                    geminiModel = settings.geminiModel
+                )
+            }
+            val pair = trResult.getOrElse { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                // Stop background lookahead quietly on rate limit / network error
+                break
+            }
+            translatedByChapter = translatedByChapter + (nextCh.id to pair)
+            completedTranslationIds = completedTranslationIds + nextCh.id
+            readyCount++
+            prefetchStatus = "next $readyCount ${if (readyCount == 1) "chapter" else "chapters"} translated & ready"
+            delay(if (effMode == NovelTranslator.MODE_AI) 500L else 200L)
+        }
     }
 
     // Track real reading duration for Stats & Streak Dashboard
@@ -518,6 +626,9 @@ fun NovelReaderScreen(
         val safePagedIndex = pagedIndex.coerceIn(0, (pagedPages.lastIndex).coerceAtLeast(0))
         val currentPagedPage = pagedPages.getOrNull(safePagedIndex)
         val activeChapter = if (isHorizontal) chapter else verticalPosition.first
+        LaunchedEffect(activeChapter.id) {
+            activeChapterId = activeChapter.id
+        }
         val currentParagraph = if (isHorizontal) {
             currentPagedPage?.firstBlockIndex ?: anchorBlockForRepagination
         } else {
@@ -1654,8 +1765,8 @@ fun NovelReaderScreen(
             sourceLang = settings.novelTranslateSource,
             translateMode = settings.novelTranslateMode,
             hasGeminiKey = settings.geminiApiKey.isNotBlank(),
-            detectedLang = translatedByChapter[chapter.id]?.first,
-            statusMessage = translateStatus,
+            detectedLang = translatedByChapter[activeChapterId]?.first ?: translatedByChapter[chapter.id]?.first,
+            statusMessage = translateStatus ?: prefetchStatus,
             errorMessage = translateError,
             onToggleEnabled = { on ->
                 vm.updateSettings { it.copy(novelTranslateEnabled = on) }
@@ -1676,6 +1787,8 @@ fun NovelReaderScreen(
             onClearCache = {
                 NovelTranslator.clearCacheForManga(context, manga.id)
                 translatedByChapter = emptyMap()
+                completedTranslationIds = emptySet()
+                prefetchStatus = null
                 if (settings.novelTranslateEnabled) translateRetryTick++
             },
             onDismiss = { showTranslateDialog = false }

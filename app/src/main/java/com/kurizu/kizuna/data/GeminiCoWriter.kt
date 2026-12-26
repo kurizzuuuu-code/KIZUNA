@@ -1,5 +1,6 @@
 package com.kurizu.kizuna.data
 
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -7,6 +8,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 enum class CoWriterAction(
@@ -48,11 +50,15 @@ object GeminiCoWriter {
 
     private val client by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(75, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+            .retryOnConnectionFailure(true)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .build()
     }
+
+    private val cachedModelsByKey = ConcurrentHashMap<String, List<Pair<String, String>>>()
 
     /**
      * Queries Google AI Studio's `/v1beta/models` endpoint for this key and returns
@@ -348,22 +354,18 @@ object GeminiCoWriter {
         if (numberedParagraphs.isEmpty()) return emptyMap()
 
         val systemPrompt = """
-            You are an expert literary translator translating $sourceLangName webnovels into fluent, natural English.
-            Rules:
-            - Translate idioms, metaphors, and implied subjects naturally so every sentence reads like published English fiction, never stiff word-for-word machine translation.
-            - Keep English grammar, tense, subject-verb agreement, and pronouns completely natural and consistent across dialogue and narration.
-            - Preserve tone, character voice, and standard webnovel terminology (e.g., pheromones, Alpha/Beta/Omega, mana, cultivation, hunter, system windows).
-            - Keep exact paragraph numbering format: output ONLY lines formatted as `[N] translated text` for each input `[N]`.
-            - Do NOT merge, split, skip, summarize, or add commentary or notes.
+            Translate $sourceLangName webnovel paragraphs into fluent, idiomatic English fiction.
+            - Natural grammar, tense, dialogue flow, and consistent pronouns/names.
+            - Keep standard webnovel terms (pheromone, Alpha/Beta/Omega, mana, cultivation, system).
+            - Output ONLY `[N] translated text` for every input `[N]`. No merging, skipping, or notes.
         """.trimIndent()
 
         val userPrompt = buildString {
             if (previousContext.isNotBlank()) {
-                appendLine("Recent context (for pronoun/character continuity, do NOT translate this section):")
-                appendLine(previousContext.takeLast(600))
+                appendLine("Context only (do NOT translate):")
+                appendLine(previousContext.takeLast(500))
                 appendLine()
             }
-            appendLine("Translate each numbered paragraph below from $sourceLangName to natural English:")
             numberedParagraphs.forEach { (idx, text) ->
                 append("[").append(idx).append("] ").appendLine(text.replace("\n", " "))
             }
@@ -376,24 +378,25 @@ object GeminiCoWriter {
                 model = safeModel,
                 systemPrompt = systemPrompt,
                 userPrompt = userPrompt,
-                maxOutputTokens = 4096,
-                temperature = 0.35
+                maxOutputTokens = 8192,
+                temperature = 0.3,
+                disableThinking = true
             )
         } catch (t: IOException) {
             val msg = t.message.orEmpty()
             if (msg.contains("isn't available", ignoreCase = true) || msg.contains("limit", ignoreCase = true)) {
-                val fallback = runCatching { fetchAvailableModels(cleanKey) }
+                val models = cachedModelsByKey[cleanKey] ?: runCatching { fetchAvailableModels(cleanKey) }
                     .getOrDefault(emptyList())
-                    .firstOrNull { it.first != safeModel }
-                    ?.first
-                    ?: throw t
+                    .also { if (it.isNotEmpty()) cachedModelsByKey[cleanKey] = it }
+                val fallback = models.firstOrNull { it.first != safeModel }?.first ?: throw t
                 callGemini(
                     apiKey = cleanKey,
                     model = fallback,
                     systemPrompt = systemPrompt,
                     userPrompt = userPrompt,
-                    maxOutputTokens = 4096,
-                    temperature = 0.35
+                    maxOutputTokens = 8192,
+                    temperature = 0.3,
+                    disableThinking = true
                 )
             } else {
                 throw t
@@ -434,9 +437,21 @@ object GeminiCoWriter {
         systemPrompt: String,
         userPrompt: String,
         maxOutputTokens: Int,
-        temperature: Double
+        temperature: Double,
+        disableThinking: Boolean = false
     ): String {
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+
+        val supportsZeroThinking = disableThinking &&
+            model.startsWith("gemini-2.5", ignoreCase = true) &&
+            !model.contains("pro", ignoreCase = true)
+
+        val genConfig = JSONObject()
+            .put("temperature", temperature)
+            .put("maxOutputTokens", maxOutputTokens)
+        if (supportsZeroThinking) {
+            genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        }
 
         val payload = JSONObject().apply {
             put(
@@ -457,12 +472,7 @@ object GeminiCoWriter {
                         )
                 )
             )
-            put(
-                "generationConfig",
-                JSONObject()
-                    .put("temperature", temperature)
-                    .put("maxOutputTokens", maxOutputTokens)
-            )
+            put("generationConfig", genConfig)
         }
 
         val req = Request.Builder()
@@ -478,6 +488,18 @@ object GeminiCoWriter {
                 val apiMsg = runCatching {
                     JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty()
                 }.getOrDefault("")
+                // If a model variant rejects thinkingConfig, retry once cleanly without it
+                if (res.code == 400 && supportsZeroThinking && apiMsg.contains("thinking", ignoreCase = true)) {
+                    return callGemini(
+                        apiKey = apiKey,
+                        model = model,
+                        systemPrompt = systemPrompt,
+                        userPrompt = userPrompt,
+                        maxOutputTokens = maxOutputTokens,
+                        temperature = temperature,
+                        disableThinking = false
+                    )
+                }
                 val friendly = when (res.code) {
                     400, 401, 403 -> "Invalid Gemini API key. Check your key from Google AI Studio."
                     404 -> "Model '$model' isn't available right now. Try switching models."
