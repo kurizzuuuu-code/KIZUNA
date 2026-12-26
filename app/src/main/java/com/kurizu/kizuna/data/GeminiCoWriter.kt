@@ -332,6 +332,102 @@ object GeminiCoWriter {
         }
     }
 
+    /**
+     * Translates a numbered batch of Korean/Chinese light-novel paragraphs into natural,
+     * idiomatic English prose while preserving exact paragraph alignment (`[0]`, `[1]`, ...).
+     */
+    fun translateNovelBatch(
+        apiKey: String,
+        model: String,
+        sourceLangName: String,
+        numberedParagraphs: List<Pair<Int, String>>,
+        previousContext: String = ""
+    ): Map<Int, String> {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) throw IOException("Add your free Gemini API key in Novel Writer -> AI to use AI Literary translation.")
+        if (numberedParagraphs.isEmpty()) return emptyMap()
+
+        val systemPrompt = """
+            You are an expert literary translator translating $sourceLangName webnovels into fluent, natural English.
+            Rules:
+            - Translate idioms, metaphors, and implied subjects naturally so every sentence reads like published English fiction, never stiff word-for-word machine translation.
+            - Keep English grammar, tense, subject-verb agreement, and pronouns completely natural and consistent across dialogue and narration.
+            - Preserve tone, character voice, and standard webnovel terminology (e.g., pheromones, Alpha/Beta/Omega, mana, cultivation, hunter, system windows).
+            - Keep exact paragraph numbering format: output ONLY lines formatted as `[N] translated text` for each input `[N]`.
+            - Do NOT merge, split, skip, summarize, or add commentary or notes.
+        """.trimIndent()
+
+        val userPrompt = buildString {
+            if (previousContext.isNotBlank()) {
+                appendLine("Recent context (for pronoun/character continuity, do NOT translate this section):")
+                appendLine(previousContext.takeLast(600))
+                appendLine()
+            }
+            appendLine("Translate each numbered paragraph below from $sourceLangName to natural English:")
+            numberedParagraphs.forEach { (idx, text) ->
+                append("[").append(idx).append("] ").appendLine(text.replace("\n", " "))
+            }
+        }
+
+        val safeModel = model.ifBlank { "gemini-2.5-flash-lite" }
+        val responseText = try {
+            callGemini(
+                apiKey = cleanKey,
+                model = safeModel,
+                systemPrompt = systemPrompt,
+                userPrompt = userPrompt,
+                maxOutputTokens = 4096,
+                temperature = 0.35
+            )
+        } catch (t: IOException) {
+            val msg = t.message.orEmpty()
+            if (msg.contains("isn't available", ignoreCase = true) || msg.contains("limit", ignoreCase = true)) {
+                val fallback = runCatching { fetchAvailableModels(cleanKey) }
+                    .getOrDefault(emptyList())
+                    .firstOrNull { it.first != safeModel }
+                    ?.first
+                    ?: throw t
+                callGemini(
+                    apiKey = cleanKey,
+                    model = fallback,
+                    systemPrompt = systemPrompt,
+                    userPrompt = userPrompt,
+                    maxOutputTokens = 4096,
+                    temperature = 0.35
+                )
+            } else {
+                throw t
+            }
+        }
+
+        val parsed = LinkedHashMap<Int, String>()
+        val lineRegex = Regex("""^\[(\d+)]\s*(.*)$""")
+        var currentIdx: Int? = null
+        val buffer = StringBuilder()
+
+        fun flushCurrent() {
+            val idx = currentIdx ?: return
+            val value = buffer.toString().trim()
+            if (value.isNotEmpty()) parsed[idx] = value
+            buffer.clear()
+        }
+
+        responseText.lines().forEach { rawLine ->
+            val trimmed = rawLine.trim()
+            val m = lineRegex.matchEntire(trimmed)
+            if (m != null) {
+                flushCurrent()
+                currentIdx = m.groupValues[1].toIntOrNull()
+                buffer.append(m.groupValues[2].trim())
+            } else if (currentIdx != null && trimmed.isNotEmpty()) {
+                if (buffer.isNotEmpty()) buffer.append(' ')
+                buffer.append(trimmed)
+            }
+        }
+        flushCurrent()
+        return parsed
+    }
+
     private fun callGemini(
         apiKey: String,
         model: String,

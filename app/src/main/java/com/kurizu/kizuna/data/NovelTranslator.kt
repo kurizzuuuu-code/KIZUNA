@@ -19,9 +19,12 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
- * 100% offline on-device Light Novel text translator powered by Google ML Kit Translate.
- * Supports Korean (ko -> en) and Chinese (zh -> en), auto-detects Hangul vs Hanzi per chapter,
- * preserves inline `[[IMG:...]]` tags, and caches translated chapters on disk for instant reopening.
+ * Light Novel text translator (Korean & Chinese -> English) supporting two modes:
+ * - **Offline (ML Kit + Grammar Polish)**: 100% on-device offline translation with webnovel
+ *   pre-processing (idioms, terms, quotes) and English grammar/punctuation post-processing.
+ * - **AI Literary (Gemini)**: context-aware batch translation for fluent, natural novel prose.
+ *
+ * Preserves inline `[[IMG:...]]` tags and caches translated chapters on disk for instant reopening.
  */
 object NovelTranslator {
 
@@ -29,6 +32,10 @@ object NovelTranslator {
     const val LANG_KOREAN = "ko"
     const val LANG_CHINESE = "zh"
 
+    const val MODE_OFFLINE = "offline"
+    const val MODE_AI = "ai"
+
+    private const val CACHE_VERSION = "v2"
     private const val BLOCK_SEPARATOR = "\n<<<KIZUNA_TR_SEP>>>\n"
 
     private val translators = ConcurrentHashMap<String, Translator>()
@@ -145,16 +152,189 @@ object NovelTranslator {
         }
     }
 
-    private fun cacheFile(context: Context, mangaId: String, chapterId: String, langCode: String): File =
-        File(context.cacheDir, "kizuna-novel-tr/$mangaId/${chapterId}_$langCode.txt")
+    private fun cacheFile(
+        context: Context,
+        mangaId: String,
+        chapterId: String,
+        langCode: String,
+        mode: String
+    ): File = File(context.cacheDir, "kizuna-novel-tr/$mangaId/${chapterId}_${langCode}_${mode}_$CACHE_VERSION.txt")
 
     fun clearCacheForManga(context: Context, mangaId: String) {
         File(context.cacheDir, "kizuna-novel-tr/$mangaId").deleteRecursively()
     }
 
     /**
-     * Translates a novel chapter's text blocks offline into English.
-     * - Automatically downloads the required ML Kit model (~30 MB) on first use if not yet present.
+     * Cleans source punctuation, broken line wraps, and common KR/CN webnovel terms that
+     * small on-device ML Kit models consistently mistranslate or mangle.
+     */
+    internal fun preProcessSource(raw: String, langCode: String): String {
+        var s = raw
+            .replace("\r\n", "\n")
+            .replace('\n', ' ')
+            .replace("「", "\"")
+            .replace("」", "\"")
+            .replace("『", "\"")
+            .replace("』", "\"")
+            .replace("《", "<")
+            .replace("》", ">")
+            .replace("……", "...")
+            .replace("…", "...")
+            .replace("。", ". ")
+            .replace("，", ", ")
+            .replace("！", "! ")
+            .replace("？", "? ")
+            .replace("：", ": ")
+            .replace("；", "; ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        if (langCode == LANG_KOREAN) {
+            s = s
+                .replace("페로몬", "pheromone")
+                .replace("히트사이클", "heat cycle")
+                .replace("러트", "rut")
+                .replace("오메가", "Omega")
+                .replace("알파", "Alpha")
+                .replace("베타", "Beta")
+                .replace("물 한 모금도 마시지 않", "hasn't even drunk a drop of water")
+                .replace("물 한 모금 안 마셨", "hasn't even had a drop of water")
+        } else if (langCode == LANG_CHINESE) {
+            s = s
+                .replace("信息素", "pheromone")
+                .replace("发情期", "heat cycle")
+                .replace("易感期", "rut")
+                .replace("滴水未进", "hasn't even had a drop of water")
+                .replace("水米未进", "hasn't had a bite to eat or a drop of water")
+                .replace("一点水也没喝", "hasn't drunk any water at all")
+                .replace("一口水都没喝", "hasn't even taken a sip of water")
+        }
+        return s
+    }
+
+    /**
+     * Polishes English grammar, webnovel terminology, and punctuation quirks produced by
+     * on-device ML Kit translation so sentences read much more naturally.
+     */
+    internal fun postProcessEnglish(raw: String): String {
+        var s = raw.trim()
+        if (s.isEmpty()) return s
+
+        // 1. Normalize spacing around punctuation, quotes, and angle brackets
+        s = s
+            .replace(Regex("\\s+([.,!?;:])"), "$1")
+            .replace(Regex("<\\s+"), "<")
+            .replace(Regex("\\s+>"), ">")
+            .replace(Regex("\\(\\s+"), "(")
+            .replace(Regex("\\s+\\)"), ")")
+            .replace(Regex("\\[\\s+"), "[")
+            .replace(Regex("\\s+\\]"), "]")
+            .replace(Regex("\"\\s+\\.\\.\\."), "\"...")
+            .replace(Regex("\"\\s+"), "\"")
+            .replace(Regex("\\s+\""), "\"")
+            .replace(Regex("\\.{4,}"), "...")
+            .replace(Regex(" {2,}"), " ")
+
+        // 2. Fix webnovel terms ML Kit often mangles
+        val termFixes = listOf(
+            Regex("\\b[Ff]elimon\\b") to "pheromone",
+            Regex("\\b[Ff]eromon(e|es)?\\b") to "pheromone",
+            Regex("\\b[Pp]herimon\\b") to "pheromone",
+            Regex("\\b[Pp]eromon\\b") to "pheromone",
+            Regex("\\balpha\\b") to "Alpha",
+            Regex("\\bbeta\\b") to "Beta",
+            Regex("\\bomega\\b") to "Omega",
+            Regex("(?i)\\bfrom yesterday,?\\s+there is no water\\b") to "he hasn't even had a drop of water since yesterday",
+            Regex("(?i)\\bsince yesterday,?\\s+there is no water\\b") to "he hasn't even had a drop of water since yesterday",
+            Regex("(?i)\\bthere is no water since yesterday\\b") to "he hasn't even had a drop of water since yesterday"
+        )
+        for ((rx, rep) in termFixes) {
+            s = rx.replace(s, rep)
+        }
+
+        // 3. Fix frequent ML Kit English subject-verb & auxiliary grammar mistakes
+        val grammarFixes = listOf(
+            Regex("\\b(Why|What|Where|Who|How|When) is you\\b") to "$1 are you",
+            Regex("\\b(why|what|where|who|how|when) is you\\b") to "$1 are you",
+            Regex("\\bYou is\\b") to "You are",
+            Regex("\\byou is\\b") to "you are",
+            Regex("\\bThey is\\b") to "They are",
+            Regex("\\bthey is\\b") to "they are",
+            Regex("\\bWe is\\b") to "We are",
+            Regex("\\bwe is\\b") to "we are",
+            Regex("\\bI is\\b") to "I am",
+            Regex("\\bYou was\\b") to "You were",
+            Regex("\\byou was\\b") to "you were",
+            Regex("\\bThey was\\b") to "They were",
+            Regex("\\bthey was\\b") to "they were",
+            Regex("\\bWe was\\b") to "We were",
+            Regex("\\bwe was\\b") to "we were",
+            Regex("\\b(He|She|It) don't\\b") to "$1 doesn't",
+            Regex("\\b(he|she|it) don't\\b") to "$1 doesn't",
+            Regex("\\b(doesn't|didn't|don't|won't|can't) has\\b") to "$1 have",
+            Regex("\\b(didn't|did not) went\\b") to "$1 go",
+            Regex("\\b(didn't|did not) knew\\b") to "$1 know",
+            Regex("\\b(didn't|did not) saw\\b") to "$1 see",
+            Regex("\\b(didn't|did not) came\\b") to "$1 come",
+            Regex("\\b(didn't|did not) said\\b") to "$1 say",
+            Regex("\\b(didn't|did not) took\\b") to "$1 take",
+            Regex("\\b(didn't|did not) had\\b") to "$1 have",
+            Regex("\\b(didn't|did not) made\\b") to "$1 make",
+            Regex("\\b(didn't|did not) felt\\b") to "$1 feel",
+            Regex("\\b(didn't|did not) thought\\b") to "$1 think",
+            Regex("\\b(doesn't|does not) knows\\b") to "$1 know",
+            Regex("\\b(doesn't|does not) wants\\b") to "$1 want",
+            Regex("\\b(doesn't|does not) likes\\b") to "$1 like",
+            Regex("\\b(doesn't|does not) seems\\b") to "$1 seem",
+            Regex("\\bmore better\\b") to "better",
+            Regex("\\breturn back\\b") to "return",
+            Regex("\\bcan't able to\\b") to "unable to",
+            Regex("\\bcannot able to\\b") to "unable to",
+            Regex("\\bnot willing to\\.$") to "unwilling."
+        )
+        for ((rx, rep) in grammarFixes) {
+            s = rx.replace(s, rep)
+        }
+
+        // 4. Clean spacing after ellipsis inside dialogue: `"... But` -> `"...But` or `"... But` clean
+        s = s.replace(Regex("([.!?])([A-Za-z])"), "$1 $2")
+            .replace(Regex("\\.\\.\\.\\s+([a-z])")) { m -> "... ${m.groupValues[1]}" }
+
+        // 5. Capitalize the first alphabetical character at the start of a sentence/quote
+        s = capitalizeSentenceStarts(s)
+        return s.trim()
+    }
+
+    private fun capitalizeSentenceStarts(text: String): String {
+        val chars = text.toCharArray()
+        var needCap = true
+        for (i in chars.indices) {
+            val c = chars[i]
+            when {
+                needCap && c.isLetter() -> {
+                    chars[i] = c.uppercaseChar()
+                    needCap = false
+                }
+                c == '.' || c == '!' || c == '?' -> {
+                    // Don't force-cap mid-ellipsis unless followed by space
+                    val next = chars.getOrNull(i + 1)
+                    if (next == ' ' || next == '"' || next == '”') {
+                        needCap = true
+                    }
+                }
+                c == ' ' || c == '"' || c == '“' || c == '<' || c == '(' || c == '[' -> {
+                    // keep current needCap state
+                }
+                else -> needCap = false
+            }
+        }
+        return String(chars)
+    }
+
+    /**
+     * Translates a novel chapter's text blocks into English.
+     * - In `MODE_AI`, uses Gemini Literary batch translation (falling back to ML Kit if needed).
+     * - In `MODE_OFFLINE`, runs 100% offline ML Kit + pre/post grammar polishing.
      * - Leaves `[[IMG:...]]` blocks and pure English paragraphs untouched.
      * - Caches results on disk so reopening the chapter is instant.
      */
@@ -164,6 +344,9 @@ object NovelTranslator {
         chapterId: String,
         blocks: List<String>,
         requestedLang: String,
+        mode: String = MODE_OFFLINE,
+        geminiApiKey: String = "",
+        geminiModel: String = "gemini-2.5-flash-lite",
         onProgress: (done: Int, total: Int, status: String) -> Unit = { _, _, _ -> }
     ): Pair<String, List<String>> = withContext(Dispatchers.IO) {
         if (blocks.isEmpty()) return@withContext (requestedLang to blocks)
@@ -177,8 +360,10 @@ object NovelTranslator {
             return@withContext ("en" to blocks)
         }
 
+        val effectiveMode = if (mode == MODE_AI && geminiApiKey.isNotBlank()) MODE_AI else MODE_OFFLINE
+
         // Fast path: disk cache hit
-        val cachedFile = cacheFile(context, mangaId, chapterId, resolvedLang)
+        val cachedFile = cacheFile(context, mangaId, chapterId, resolvedLang, effectiveMode)
         if (cachedFile.isFile) {
             val cached = runCatching { cachedFile.readText(Charsets.UTF_8).split(BLOCK_SEPARATOR) }.getOrNull()
             if (cached != null && cached.size == blocks.size) {
@@ -186,14 +371,40 @@ object NovelTranslator {
             }
         }
 
-        // Ensure offline model pack is downloaded
+        val translatedBlocks = if (effectiveMode == MODE_AI) {
+            translateWithGemini(
+                blocks = blocks,
+                resolvedLang = resolvedLang,
+                apiKey = geminiApiKey,
+                model = geminiModel,
+                onProgress = onProgress
+            )
+        } else {
+            translateOfflineMlKit(
+                blocks = blocks,
+                resolvedLang = resolvedLang,
+                onProgress = onProgress
+            )
+        }
+
+        runCatching {
+            cachedFile.parentFile?.mkdirs()
+            cachedFile.writeText(translatedBlocks.joinToString(BLOCK_SEPARATOR), Charsets.UTF_8)
+        }
+        resolvedLang to translatedBlocks
+    }
+
+    private suspend fun translateOfflineMlKit(
+        blocks: List<String>,
+        resolvedLang: String,
+        onProgress: (done: Int, total: Int, status: String) -> Unit
+    ): List<String> {
         if (!isModelDownloaded(resolvedLang)) {
             onProgress(0, blocks.size, "downloading ${displayName(resolvedLang)} offline pack (~30 MB)...")
             downloadModel(resolvedLang)
         }
 
         val translator = translatorFor(resolvedLang)
-        // Also ensure translator is ready (no-op once model is on disk)
         translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).awaitResult()
 
         val total = blocks.size
@@ -210,21 +421,87 @@ object NovelTranslator {
             ) {
                 raw
             } else {
-                runCatching { translator.translate(trimmed).awaitResult() }
+                val prepped = preProcessSource(trimmed, resolvedLang)
+                val mlOut = runCatching { translator.translate(prepped).awaitResult() }
                     .getOrElse { err ->
                         throw IOException("Offline $langLabel translation failed: ${err.message}", err)
                     }
+                postProcessEnglish(mlOut)
             }
             result += translated
             if (i % 3 == 0 || i == total - 1) {
                 onProgress(i + 1, total, "translating $langLabel ${i + 1}/$total...")
             }
         }
+        return result
+    }
 
-        runCatching {
-            cachedFile.parentFile?.mkdirs()
-            cachedFile.writeText(result.joinToString(BLOCK_SEPARATOR), Charsets.UTF_8)
+    private suspend fun translateWithGemini(
+        blocks: List<String>,
+        resolvedLang: String,
+        apiKey: String,
+        model: String,
+        onProgress: (done: Int, total: Int, status: String) -> Unit
+    ): List<String> {
+        val total = blocks.size
+        val result = blocks.toMutableList()
+        val langName = displayName(resolvedLang)
+
+        // Collect indices that actually need translation (skip images & pure English)
+        val targets = blocks.indices.filter { i ->
+            val t = blocks[i].trim()
+            t.isNotBlank() && !(t.startsWith("[[IMG:") && t.endsWith("]]")) && containsCjkOrHangul(t)
         }
-        resolvedLang to result
+        if (targets.isEmpty()) return result
+
+        // Group into ~18-paragraph / ~2600-char context chunks for coherent literary prose
+        val batches = mutableListOf<List<Pair<Int, String>>>()
+        var current = mutableListOf<Pair<Int, String>>()
+        var currentChars = 0
+        for (idx in targets) {
+            val text = blocks[idx].trim()
+            if (current.isNotEmpty() && (current.size >= 18 || currentChars + text.length > 2600)) {
+                batches += current
+                current = mutableListOf()
+                currentChars = 0
+            }
+            current += idx to text
+            currentChars += text.length
+        }
+        if (current.isNotEmpty()) batches += current
+
+        var doneCount = 0
+        var prevContext = ""
+        for ((bIdx, batch) in batches.withIndex()) {
+            onProgress(doneCount, targets.size, "AI translating $langName (part ${bIdx + 1}/${batches.size})...")
+            val translatedMap = GeminiCoWriter.translateNovelBatch(
+                apiKey = apiKey,
+                model = model,
+                sourceLangName = langName,
+                numberedParagraphs = batch,
+                previousContext = prevContext
+            )
+            val contextLines = mutableListOf<String>()
+            for ((idx, original) in batch) {
+                val tr = translatedMap[idx]
+                if (!tr.isNullOrBlank()) {
+                    val polished = postProcessEnglish(tr)
+                    result[idx] = polished
+                    contextLines += polished
+                } else {
+                    // Fallback single line via offline ML Kit if Gemini skipped one index
+                    result[idx] = runCatching {
+                        if (isModelDownloaded(resolvedLang)) {
+                            val ml = translatorFor(resolvedLang).translate(preProcessSource(original, resolvedLang)).awaitResult()
+                            postProcessEnglish(ml)
+                        } else original
+                    }.getOrDefault(original)
+                }
+            }
+            prevContext = contextLines.takeLast(3).joinToString("\n")
+            doneCount += batch.size
+            onProgress(doneCount, targets.size, "AI translating $langName $doneCount/${targets.size}...")
+        }
+        return result
     }
 }

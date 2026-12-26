@@ -233,18 +233,20 @@ fun NovelReaderScreen(
     var ttsError by remember { mutableStateOf<String?>(null) }
     var showTtsTune by remember { mutableStateOf(false) }
     var showTranslateDialog by remember { mutableStateOf(false) }
-    var translatedByChapter by remember(manga.id, settings.novelTranslateSource) {
+    var translatedByChapter by remember(manga.id, settings.novelTranslateSource, settings.novelTranslateMode) {
         mutableStateOf<Map<String, Pair<String, List<String>>>>(emptyMap())
     }
     var translateStatus by remember { mutableStateOf<String?>(null) }
     var translateError by remember { mutableStateOf<String?>(null) }
     var translateRetryTick by remember { mutableIntStateOf(0) }
 
-    // Translate any loaded chapters offline (Korean / Chinese -> English) when enabled
+    // Translate any loaded chapters (Korean / Chinese -> English) when enabled
     LaunchedEffect(
         loadedChapters,
         settings.novelTranslateEnabled,
         settings.novelTranslateSource,
+        settings.novelTranslateMode,
+        settings.geminiApiKey,
         translateRetryTick
     ) {
         if (!settings.novelTranslateEnabled) {
@@ -262,6 +264,9 @@ fun NovelReaderScreen(
                     chapterId = loaded.chapter.id,
                     blocks = loaded.blocks,
                     requestedLang = settings.novelTranslateSource,
+                    mode = settings.novelTranslateMode,
+                    geminiApiKey = settings.geminiApiKey,
+                    geminiModel = settings.geminiModel,
                     onProgress = { _, _, status -> translateStatus = status }
                 )
             }
@@ -1642,11 +1647,13 @@ fun NovelReaderScreen(
         }
     }
 
-    // Offline ML Kit Translation (Korean / Chinese -> English) dialog
+    // Novel Translation (Korean / Chinese -> English) dialog
     if (showTranslateDialog) {
         NovelTranslateDialog(
             enabled = settings.novelTranslateEnabled,
             sourceLang = settings.novelTranslateSource,
+            translateMode = settings.novelTranslateMode,
+            hasGeminiKey = settings.geminiApiKey.isNotBlank(),
             detectedLang = translatedByChapter[chapter.id]?.first,
             statusMessage = translateStatus,
             errorMessage = translateError,
@@ -1656,6 +1663,10 @@ fun NovelReaderScreen(
             },
             onSelectSource = { lang ->
                 vm.updateSettings { it.copy(novelTranslateSource = lang) }
+                if (settings.novelTranslateEnabled) translateRetryTick++
+            },
+            onSelectMode = { mode ->
+                vm.updateSettings { it.copy(novelTranslateMode = mode) }
                 if (settings.novelTranslateEnabled) translateRetryTick++
             },
             onClearCache = {
@@ -2066,11 +2077,14 @@ private fun NovelInlineIllustration(
 private fun NovelTranslateDialog(
     enabled: Boolean,
     sourceLang: String,
+    translateMode: String,
+    hasGeminiKey: Boolean,
     detectedLang: String?,
     statusMessage: String?,
     errorMessage: String?,
     onToggleEnabled: (Boolean) -> Unit,
     onSelectSource: (String) -> Unit,
+    onSelectMode: (String) -> Unit,
     onClearCache: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -2096,19 +2110,23 @@ private fun NovelTranslateDialog(
         ) {
             WindowCard(
                 title = "translate.novel",
-                badge = if (enabled) "offline on" else "off",
+                badge = when {
+                    !enabled -> "off"
+                    translateMode == NovelTranslator.MODE_AI && hasGeminiKey -> "ai literary"
+                    else -> "offline"
+                },
                 modifier = Modifier
                     .widthIn(max = 420.dp)
                     .fillMaxWidth()
             ) {
                 Column(
                     Modifier
-                        .heightIn(max = 520.dp)
+                        .heightIn(max = 540.dp)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        "100% offline on-device Korean & Chinese → English novel text translation (powered by ML Kit). Translated chapters are cached locally.",
+                        "Translate Korean & Chinese novels to English. Use Offline ML Kit + Grammar Polish anytime, or AI Literary (Gemini) for natural novel-quality prose & idioms (cached locally).",
                         fontFamily = QuicksandFamily,
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
@@ -2161,6 +2179,37 @@ private fun NovelTranslateDialog(
                             packError ?: errorMessage.orEmpty(),
                             fontFamily = QuicksandFamily,
                             fontSize = 12.sp,
+                            color = PinkHot
+                        )
+                    }
+
+                    Text(
+                        "translation quality",
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 8.sp,
+                        color = palette.cardTextSoft
+                    )
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        KizunaChip(
+                            text = "offline + polish",
+                            selected = translateMode != NovelTranslator.MODE_AI
+                        ) { onSelectMode(NovelTranslator.MODE_OFFLINE) }
+                        KizunaChip(
+                            text = "ai literary (gemini)",
+                            selected = translateMode == NovelTranslator.MODE_AI
+                        ) { onSelectMode(NovelTranslator.MODE_AI) }
+                    }
+                    if (translateMode == NovelTranslator.MODE_AI && !hasGeminiKey) {
+                        Text(
+                            "No Gemini API key saved yet — add your free key in Novel Writer → AI, or switch to Offline + Polish.",
+                            fontFamily = QuicksandFamily,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
                             color = PinkHot
                         )
                     }
