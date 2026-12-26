@@ -72,6 +72,7 @@ class LibraryUpdateWorker(
         }
 
         repo.markLibraryUpdated()
+        repo.flushPersist()
         if (totalNew > 0) {
             postUpdateNotification(applicationContext, totalNew, updatedTitles)
         }
@@ -106,10 +107,11 @@ class LibraryUpdateWorker(
     }
 
     private suspend fun refreshExtension(repo: KizunaRepository, extManager: ExtensionManager, manga: Manga): Int {
+        val remoteUrl = manga.remoteId?.takeIf { it.isNotBlank() } ?: return 0
         val sourceId = manga.source.removePrefix("ext:").toLongOrNull() ?: return 0
         val source = extManager.sourceById(sourceId) ?: return 0
         val smanga = SManga.create().apply {
-            url = manga.remoteId ?: ""
+            url = remoteUrl
             title = manga.title
         }
         val update = source.getMangaUpdate(smanga, emptyList(), false, true)

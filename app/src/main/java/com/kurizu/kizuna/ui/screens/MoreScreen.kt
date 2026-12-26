@@ -1,8 +1,10 @@
 package com.kurizu.kizuna.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +24,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Bookmark
@@ -100,6 +104,7 @@ import com.kurizu.kizuna.ui.theme.Yellow
 import com.kurizu.kizuna.ui.theme.accentColor
 import com.kurizu.kizuna.ui.theme.parseHexColor
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MoreScreen(
     state: PersistedState,
@@ -119,7 +124,10 @@ fun MoreScreen(
     var confirmDeleteImports by remember { mutableStateOf(false) }
     var confirmRestore by remember { mutableStateOf(false) }
     var renameCategory by remember { mutableStateOf<Category?>(null) }
+    var deleteCategoryTarget by remember { mutableStateOf<Category?>(null) }
     var newCategory by remember { mutableStateOf("") }
+    var autoBackups by remember { mutableStateOf(vm.listAutoBackups()) }
+    var restoreAutoTarget by remember { mutableStateOf<java.io.File?>(null) }
     var showAccentWheel by remember { mutableStateOf(false) }
     var showThemeWheel by remember { mutableStateOf(false) }
 
@@ -149,24 +157,14 @@ fun MoreScreen(
             val totalManga = remember(state.library) { state.library.count { !it.isNovel } }
             val totalNovels = remember(state.library) { state.library.count { it.isNovel } }
             val chaptersRead = remember(state.library) { state.library.sumOf { it.readCount } }
-            val readingStreak = remember(state.history) {
-                if (state.history.isEmpty()) 0 else {
-                    val cal = java.util.Calendar.getInstance()
-                    fun dayKey(ts: Long): Int {
-                        cal.timeInMillis = ts
-                        return cal.get(java.util.Calendar.YEAR) * 1000 + cal.get(java.util.Calendar.DAY_OF_YEAR)
-                    }
-                    val days = state.history.map { dayKey(it.at) }.toSet()
-                    val today = dayKey(System.currentTimeMillis())
-                    val start = if (today in days) today else today - 1
-                    var streak = 0
-                    var cursor = start
-                    while (cursor in days) {
-                        streak++
-                        cursor--
-                    }
-                    streak
+            val readingStreak = remember(state.dailyReadingSeconds, state.history) {
+                val map = state.dailyReadingSeconds.toMutableMap()
+                val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                state.history.forEach { entry ->
+                    val k = fmt.format(java.util.Date(entry.at))
+                    if ((map[k] ?: 0L) <= 0L) map[k] = 60L
                 }
+                com.kurizu.kizuna.data.KizunaRepository.computeCurrentStreakDays(map)
             }
             val topGenres = remember(state.library) {
                 state.library
@@ -778,28 +776,31 @@ fun MoreScreen(
                 badge = "${state.categories.size}",
                 modifier = Modifier.fillMaxWidth()
             ) {
-                if (state.categories.isEmpty()) {
+                val sortedCats = state.categories.sortedBy { it.order }
+                if (sortedCats.isEmpty()) {
                     Text(
-                        "No categories yet. Make shelves like “favourites”, “ongoing” or “comfort reads”.",
+                        "No categories yet. Make shelves like “Manga”, “Novels”, or “Favorites”.",
                         fontFamily = QuicksandFamily,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
                         color = palette.cardTextSoft
                     )
                 }
-                state.categories.forEach { category ->
+                sortedCats.forEachIndexed { idx, category ->
                     val count = state.library.count { category.id in it.categoryIds }
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .clip(RoundedCornerShape(9.dp))
+                            .combinedClickable(
+                                onClick = { renameCategory = category },
+                                onLongClick = { deleteCategoryTarget = category }
+                            )
+                            .padding(vertical = 4.dp, horizontal = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Column(
-                            Modifier
-                                .weight(1f)
-                                .clickable { renameCategory = category }
-                        ) {
+                        Column(Modifier.weight(1f)) {
                             Text(
                                 category.name,
                                 fontFamily = QuicksandFamily,
@@ -808,10 +809,26 @@ fun MoreScreen(
                                 color = palette.cardText
                             )
                             Text(
-                                "$count title${if (count == 1) "" else "s"} · tap to rename",
+                                "$count title${if (count == 1) "" else "s"} · tap rename · hold delete",
                                 fontFamily = SilkscreenFamily,
                                 fontSize = 7.sp,
                                 color = palette.cardTextSoft
+                            )
+                        }
+                        if (sortedCats.size > 1) {
+                            IconButtonPixel(
+                                icon = Icons.Default.ArrowUpward,
+                                contentDescription = "Move up",
+                                accent = if (idx > 0) Mist else palette.chipBg,
+                                size = 26.dp,
+                                onClick = { if (idx > 0) vm.moveCategory(category.id, -1) }
+                            )
+                            IconButtonPixel(
+                                icon = Icons.Default.ArrowDownward,
+                                contentDescription = "Move down",
+                                accent = if (idx < sortedCats.lastIndex) Mist else palette.chipBg,
+                                size = 26.dp,
+                                onClick = { if (idx < sortedCats.lastIndex) vm.moveCategory(category.id, 1) }
                             )
                         }
                         IconButtonPixel(
@@ -819,9 +836,31 @@ fun MoreScreen(
                             contentDescription = "Delete category",
                             accent = PinkHot,
                             size = 28.dp,
-                            onClick = { vm.deleteCategory(category.id) }
+                            onClick = { deleteCategoryTarget = category }
                         )
                     }
+                }
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = palette.border.copy(alpha = 0.14f), thickness = 1.dp)
+                Spacer(Modifier.height(8.dp))
+                SettingToggle(
+                    title = "ask category when adding",
+                    subtitle = "show category picker whenever you add a manga or novel",
+                    checked = settings.askCategoryOnAdd
+                ) { vm.updateSettings { it.copy(askCategoryOnAdd = !it.askCategoryOnAdd) } }
+                if (!settings.askCategoryOnAdd) {
+                    Spacer(Modifier.height(6.dp))
+                    SettingLabel("default category for 1-tap add")
+                    val defaultOpts = buildList {
+                        add("" to "auto (manga/novels)")
+                        add("none" to "all only")
+                        sortedCats.forEach { add(it.id to it.name.lowercase()) }
+                    }
+                    ChipRow(
+                        options = defaultOpts,
+                        selected = settings.defaultCategoryId,
+                        onSelect = { id -> vm.updateSettings { it.copy(defaultCategoryId = id) } }
+                    )
                 }
                 val hasMangaCat = state.categories.any { it.name.equals("Manga", ignoreCase = true) }
                 val hasNovelsCat = state.categories.any {
@@ -1186,7 +1225,72 @@ fun MoreScreen(
                     checked = settings.extensionUpdates
                 ) { vm.updateSettings { it.copy(extensionUpdates = !it.extensionUpdates) } }
                 Spacer(Modifier.height(14.dp))
-                SettingLabel("backup & restore")
+                SettingLabel("auto-backup (local rotation)")
+                ChipRow(
+                    options = listOf(
+                        "off" to "off",
+                        "daily" to "daily",
+                        "weekly" to "weekly"
+                    ),
+                    selected = settings.autoBackupInterval,
+                    onSelect = { value -> vm.updateSettings { it.copy(autoBackupInterval = value) } }
+                )
+                if (settings.autoBackupInterval != "off") {
+                    Spacer(Modifier.height(6.dp))
+                    ChipRow(
+                        options = listOf("3" to "keep 3", "5" to "keep 5"),
+                        selected = settings.autoBackupMaxFiles.toString(),
+                        onSelect = { v ->
+                            vm.updateSettings { it.copy(autoBackupMaxFiles = v.toIntOrNull() ?: 5) }
+                        }
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PixelButton(
+                        text = "auto-backup now",
+                        icon = Icons.Default.Backup,
+                        accent = Mist,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        vm.runAutoBackupNow { freshList -> autoBackups = freshList }
+                    }
+                }
+                if (autoBackups.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    autoBackups.take(5).forEach { file ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.chipBg)
+                                .border(1.5.dp, palette.border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    file.name.removePrefix("kizuna-auto-").removeSuffix(".json"),
+                                    fontFamily = SilkscreenFamily,
+                                    fontSize = 7.sp,
+                                    color = palette.cardText
+                                )
+                                Text(
+                                    "${vm.formatBytes(file.length())} · ${relativeTime(file.lastModified())}",
+                                    fontFamily = QuicksandFamily,
+                                    fontSize = 11.sp,
+                                    color = palette.cardTextSoft
+                                )
+                            }
+                            KizunaChip(text = "restore", selected = false) {
+                                restoreAutoTarget = file
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                SettingLabel("manual backup & restore")
                 Text(
                     if (state.lastBackupAt > 0L) "Last backup ${relativeTime(state.lastBackupAt)}"
                     else "No backup yet. A JSON backup includes your shelf, categories, history and settings.",
@@ -1247,9 +1351,10 @@ fun MoreScreen(
 
         // --------------------------------------------------------------- about
         item {
+            val verLabel = com.kurizu.kizuna.data.AppUpdater.normalizeVersion(com.kurizu.kizuna.BuildConfig.VERSION_NAME)
             WindowCard(
                 title = "kizuna.exe",
-                badge = "v1.0.0",
+                badge = "v$verLabel",
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1284,7 +1389,7 @@ fun MoreScreen(
                 PixelProgress(1f, height = 8.dp, accent = LocalAccent.current)
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    "version · 1.0.0 (Mihon-style)\nfonts · chango / quicksand / silkscreen / gaegu\nsources · local cbz + folders + mangadex + extensions\nextensions · tachiyomix 1.6 compatible",
+                    "version · v$verLabel (Mihon-style)\nfonts · chango / quicksand / silkscreen / gaegu\nsources · local cbz + epub + pdf + mangadex + extensions\nextensions · tachiyomix 1.6 compatible",
                     fontFamily = SilkscreenFamily,
                     fontSize = 7.sp,
                     lineHeight = 13.sp,
@@ -1347,6 +1452,74 @@ fun MoreScreen(
                 }
             },
             confirmButton = {}
+        )
+    }
+
+    deleteCategoryTarget?.let { cat ->
+        AlertDialog(
+            onDismissRequest = { deleteCategoryTarget = null },
+            containerColor = palette.cardBg,
+            titleContentColor = palette.cardText,
+            textContentColor = palette.cardTextSoft,
+            title = { Text("delete “${cat.name}”?", fontFamily = ChangoFamily, fontSize = 20.sp, color = palette.cardText) },
+            text = {
+                Text(
+                    "Remove this category tab? All your titles stay safe in All, and you can put Manga or Novels back anytime.",
+                    fontFamily = QuicksandFamily,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = palette.cardTextSoft
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        vm.deleteCategory(cat.id)
+                        deleteCategoryTarget = null
+                    }
+                ) {
+                    Text("delete", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = PinkHot)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteCategoryTarget = null }) {
+                    Text("cancel", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = palette.cardTextSoft)
+                }
+            }
+        )
+    }
+
+    restoreAutoTarget?.let { file ->
+        AlertDialog(
+            onDismissRequest = { restoreAutoTarget = null },
+            containerColor = palette.cardBg,
+            titleContentColor = palette.cardText,
+            textContentColor = palette.cardTextSoft,
+            title = { Text("restore auto-backup?", fontFamily = ChangoFamily, fontSize = 20.sp, color = palette.cardText) },
+            text = {
+                Text(
+                    "Replace your current library and settings with ${file.name}?",
+                    fontFamily = QuicksandFamily,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = palette.cardTextSoft
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        vm.restoreAutoBackup(file)
+                        restoreAutoTarget = null
+                    }
+                ) {
+                    Text("restore", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = PinkHot)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { restoreAutoTarget = null }) {
+                    Text("cancel", fontFamily = SilkscreenFamily, fontSize = 10.sp, color = palette.cardTextSoft)
+                }
+            }
         )
     }
 

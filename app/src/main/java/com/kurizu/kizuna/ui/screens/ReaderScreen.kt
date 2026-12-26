@@ -16,6 +16,8 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,7 +46,10 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FormatListBulleted
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewCarousel
@@ -106,6 +111,7 @@ import com.kurizu.kizuna.data.Manga
 import com.kurizu.kizuna.data.PersistedState
 import com.kurizu.kizuna.data.Settings
 import com.kurizu.kizuna.ui.components.IconButtonPixel
+import com.kurizu.kizuna.ui.components.KizunaChip
 import com.kurizu.kizuna.ui.components.KizunaLoadingMascot
 import com.kurizu.kizuna.ui.components.PixelButton
 import com.kurizu.kizuna.ui.components.WindowCard
@@ -294,7 +300,14 @@ fun ReaderScreen(
                         vm.updateSettings {
                             it.copy(readingDirection = if (it.readingDirection == "rtl") "ltr" else "rtl")
                         }
-                    }
+                    },
+                    onAutoScrollSpeed = { spd ->
+                        vm.updateSettings { it.copy(webtoonAutoScrollSpeed = spd.coerceIn(0.4f, 3.0f)) }
+                    },
+                    onToggleGapless = {
+                        vm.updateSettings { it.copy(webtoonGapless = !it.webtoonGapless) }
+                    },
+                    onRecordReadingSeconds = { secs -> vm.recordReadingSeconds(secs) }
                 )
             }
         }
@@ -331,7 +344,10 @@ private fun ReaderBody(
     onLoadChapterPages: suspend (String) -> Result<List<String>>,
     onProgress: (String, Int, Int, Boolean) -> Unit,
     onToggleMode: () -> Unit,
-    onToggleDirection: () -> Unit
+    onToggleDirection: () -> Unit,
+    onAutoScrollSpeed: (Float) -> Unit = {},
+    onToggleGapless: () -> Unit = {},
+    onRecordReadingSeconds: (Long) -> Unit = {}
 ) {
     val readingChapters = remember(manga.chapters) { manga.readingOrderChapters }
     var loadedChapters by remember(chapter.id) { mutableStateOf(listOf(LoadedChapter(chapter, pages))) }
@@ -542,6 +558,46 @@ private fun ReaderBody(
         runCatching { focusRequester.requestFocus() }
     }
 
+    // Track real reading duration for Stats & Streak Dashboard
+    LaunchedEffect(manga.id, chapter.id) {
+        while (true) {
+            delay(15_000L)
+            onRecordReadingSeconds(15L)
+        }
+    }
+
+    // Long-strip Webtoon / Manhwa hands-free auto-scroll
+    var autoScrollVisible by remember { mutableStateOf(false) }
+    var autoScrollRunning by remember { mutableStateOf(false) }
+    val latestAutoSpeed by rememberUpdatedState(settings.webtoonAutoScrollSpeed)
+    LaunchedEffect(vertical) {
+        if (!vertical) {
+            autoScrollRunning = false
+            autoScrollVisible = false
+        }
+    }
+    LaunchedEffect(vertical, autoScrollRunning) {
+        if (!vertical || !autoScrollRunning) return@LaunchedEffect
+        var lastNanos = 0L
+        while (autoScrollRunning) {
+            withFrameNanos { frameNanos ->
+                if (lastNanos == 0L) {
+                    lastNanos = frameNanos
+                    return@withFrameNanos
+                }
+                val dtSec = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.1f)
+                lastNanos = frameNanos
+                val pxPerSec = 175f * latestAutoSpeed.coerceIn(0.4f, 3.0f)
+                val delta = pxPerSec * dtSec
+                if (delta > 0f && listState.canScrollForward) {
+                    listState.dispatchRawDelta(delta)
+                } else if (!listState.canScrollForward && !loadingNextChapter && nextAfterActive == null) {
+                    autoScrollRunning = false
+                }
+            }
+        }
+    }
+
     LaunchedEffect(activeChapter.id, currentPage, activePageCount) {
         val atEnd = currentPage >= activePageCount - 1
         if (!atEnd) delay(400)
@@ -669,7 +725,9 @@ private fun ReaderBody(
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(settings.readerPageGap.dp)
+                    verticalArrangement = Arrangement.spacedBy(
+                        if (settings.webtoonGapless) 0.dp else settings.readerPageGap.dp
+                    )
                 ) {
                     items(verticalItems.size, key = { idx -> verticalItems[idx].key }) { idx ->
                         when (val item = verticalItems[idx]) {
@@ -707,7 +765,14 @@ private fun ReaderBody(
                                             verticalScale = 2f
                                         }
                                     },
-                                    onTap = { chrome = !chrome }
+                                    onTap = {
+                                        if (autoScrollRunning) {
+                                            autoScrollRunning = false
+                                            autoScrollVisible = true
+                                        } else {
+                                            chrome = !chrome
+                                        }
+                                    }
                                 )
                             }
                         }
@@ -926,6 +991,23 @@ private fun ReaderBody(
                     accent = Mist,
                     onClick = { onToggleMode() }
                 )
+                if (vertical) {
+                    Spacer(Modifier.width(6.dp))
+                    IconButtonPixel(
+                        icon = if (autoScrollRunning) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = "Webtoon auto-scroll",
+                        accent = if (autoScrollRunning || autoScrollVisible) LocalAccent.current else Mist,
+                        onClick = {
+                            if (!autoScrollVisible) {
+                                autoScrollVisible = true
+                                autoScrollRunning = true
+                                chrome = false
+                            } else {
+                                autoScrollRunning = !autoScrollRunning
+                            }
+                        }
+                    )
+                }
                 if (!vertical) {
                     Spacer(Modifier.width(6.dp))
                     IconButtonPixel(
@@ -935,6 +1017,76 @@ private fun ReaderBody(
                         onClick = { onToggleDirection() }
                     )
                 }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = vertical && autoScrollVisible && !chrome,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 14.dp)
+        ) {
+            val palette = LocalKizunaPalette.current
+            Column(
+                Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(palette.cardBg.copy(alpha = 0.96f))
+                    .border(2.5.dp, palette.border, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 9.dp)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButtonPixel(
+                        icon = if (autoScrollRunning) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (autoScrollRunning) "Pause auto-scroll" else "Resume auto-scroll",
+                        accent = LocalAccent.current,
+                        size = 34.dp
+                    ) { autoScrollRunning = !autoScrollRunning }
+                    Text(
+                        if (autoScrollRunning) "auto-scroll · ${String.format("%.1fx", settings.webtoonAutoScrollSpeed)}"
+                        else "paused · ${String.format("%.1fx", settings.webtoonAutoScrollSpeed)}",
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 8.sp,
+                        color = palette.cardText,
+                        modifier = Modifier.weight(1f)
+                    )
+                    KizunaChip(
+                        text = if (settings.webtoonGapless) "gapless" else "gapped",
+                        selected = settings.webtoonGapless
+                    ) { onToggleGapless() }
+                    IconButtonPixel(
+                        icon = Icons.Default.Close,
+                        contentDescription = "Close auto-scroll",
+                        accent = Mist,
+                        size = 30.dp
+                    ) {
+                        autoScrollRunning = false
+                        autoScrollVisible = false
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Slider(
+                    value = settings.webtoonAutoScrollSpeed.coerceIn(0.4f, 3.0f),
+                    onValueChange = { v ->
+                        val snapped = (kotlin.math.round(v * 10f) / 10f).coerceIn(0.4f, 3.0f)
+                        onAutoScrollSpeed(snapped)
+                    },
+                    valueRange = 0.4f..3.0f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = PinkHot,
+                        activeTrackColor = LocalAccent.current,
+                        inactiveTrackColor = Lilac.copy(alpha = 0.35f)
+                    ),
+                    modifier = Modifier.height(26.dp)
+                )
             }
         }
 

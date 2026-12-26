@@ -70,7 +70,11 @@ data class Manga(
     /** Reader sort order for chapters: asc or desc. */
     val chapterOrder: String = "asc",
     /** Author notes / story bible entries for Novel Writer projects. */
-    val notes: List<StoryNote> = emptyList()
+    val notes: List<StoryNote> = emptyList(),
+    /** Novel Writer target total word goal (default 10,000 words). */
+    val wordGoal: Int = 10_000,
+    /** Novel Writer target words per chapter (default 1,500 words). */
+    val chapterWordGoal: Int = 1_500
 ) {
     val isNovel: Boolean get() = source == "epub" || source == "studio" || source.startsWith("novel:")
     val unreadCount: Int get() = chapters.count { !it.read }
@@ -124,6 +128,8 @@ data class Settings(
     val updateInterval: String = "12h",
     val updateOnlyUnread: Boolean = true,
     val skipEntry: Boolean = false,
+    val askCategoryOnAdd: Boolean = true,
+    val defaultCategoryId: String = "",             // "" = auto (Manga/Novels), "none" = All only, or category id
 
     // ----------------------------------------------------------------- reader
     val readerMode: String = "paged",
@@ -143,6 +149,8 @@ data class Settings(
     val readerBrightness: Float = 1f,
     val readerPreload: Int = 3,
     val readerAutoNextChapter: Boolean = true,
+    val webtoonAutoScrollSpeed: Float = 1.0f,        // 0.4x..3.0x hands-free vertical scroll speed
+    val webtoonGapless: Boolean = true,              // zero-gap seamless vertical strip stitching
     val ttsSpeed: Float = 1.0f,                      // 0.6x..2.0x offline novel TTS speed
     val ttsPitch: Float = 1.0f,                      // 0.7x..1.4x offline novel TTS pitch
     val novelFontSize: Int = 18,
@@ -185,6 +193,8 @@ data class Settings(
     val showNsfwSources: Boolean = false,
     val extensionUpdates: Boolean = true,
     val backupReminder: Boolean = true,
+    val autoBackupInterval: String = "daily",        // "off" | "daily" | "weekly"
+    val autoBackupMaxFiles: Int = 5,                 // rotating local backup count (3..5)
 
     // ------------------------------------------------------------- extensions
     val repositoryUrls: List<String> = listOf(
@@ -203,7 +213,10 @@ data class PersistedState(
     val seeded: Boolean = false,
     val version: Int = 2,
     val lastBackupAt: Long = 0L,
-    val lastLibraryUpdateAt: Long = 0L
+    val lastLibraryUpdateAt: Long = 0L,
+    val totalReadingSeconds: Long = 0L,
+    val dailyReadingSeconds: Map<String, Long> = emptyMap(),
+    val longestStreakDays: Int = 0
 )
 
 data class ImportResult(

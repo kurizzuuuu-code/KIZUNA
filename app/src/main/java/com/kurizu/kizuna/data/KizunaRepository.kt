@@ -259,7 +259,7 @@ class KizunaRepository(private val context: Context) {
             return@withContext importPdf(uri)
         }
         val title = cleanTitle(name)
-        val manga = importCbzInternal(uri, title)
+        val manga = importCbzInternal(uri, title)?.let { attachDefaultImportCategory(it) }
         if (manga == null) {
             ImportResult(failed = 1, message = "That file didn't contain any readable images.")
         } else if (addManga(manga)) {
@@ -273,7 +273,7 @@ class KizunaRepository(private val context: Context) {
     suspend fun importEpub(uri: Uri): ImportResult = withContext(Dispatchers.IO) {
         val name = queryDisplayName(uri) ?: "imported_novel.epub"
         val title = cleanTitle(name)
-        val novel = EpubImporter.importEpub(context, uri, title)
+        val novel = EpubImporter.importEpub(context, uri, title)?.let { attachDefaultImportCategory(it) }
         if (novel == null) {
             ImportResult(failed = 1, message = "That EPUB didn't contain any readable chapters.")
         } else if (addManga(novel)) {
@@ -287,7 +287,7 @@ class KizunaRepository(private val context: Context) {
     suspend fun importPdf(uri: Uri): ImportResult = withContext(Dispatchers.IO) {
         val name = queryDisplayName(uri) ?: "imported_book.pdf"
         val title = cleanTitle(name)
-        val book = PdfImporter.importPdf(context, uri, title)
+        val book = PdfImporter.importPdf(context, uri, title)?.let { attachDefaultImportCategory(it) }
         if (book == null) {
             ImportResult(failed = 1, message = "That PDF couldn't be imported.")
         } else if (addManga(book)) {
@@ -591,6 +591,56 @@ class KizunaRepository(private val context: Context) {
         return result ?: Category(id = targetId, name = targetName, order = 0)
     }
 
+    private fun attachDefaultImportCategory(manga: Manga): Manga {
+        if (manga.categoryIds.isNotEmpty()) return manga
+        val cats = _state.value.categories
+        val match = if (manga.isNovel) {
+            cats.firstOrNull {
+                it.id == CAT_NOVELS_ID || it.name.equals("Novels", ignoreCase = true) || it.name.equals("Novel", ignoreCase = true)
+            }
+        } else {
+            cats.firstOrNull {
+                it.id == CAT_MANGA_ID || it.name.equals("Manga", ignoreCase = true)
+            }
+        }
+        return if (match != null) manga.copy(categoryIds = listOf(match.id)) else manga
+    }
+
+    suspend fun moveCategory(categoryId: String, delta: Int) {
+        if (delta == 0) return
+        update { current ->
+            val sorted = current.categories.sortedBy { it.order }.toMutableList()
+            val idx = sorted.indexOfFirst { it.id == categoryId }
+            if (idx < 0) return@update current
+            val targetIdx = (idx + delta).coerceIn(0, sorted.lastIndex)
+            if (targetIdx == idx) return@update current
+            val item = sorted.removeAt(idx)
+            sorted.add(targetIdx, item)
+            val reindexed = sorted.mapIndexed { i, cat -> cat.copy(order = i) }
+            current.copy(categories = reindexed)
+        }
+    }
+
+    suspend fun recordReadingSeconds(seconds: Long) {
+        if (seconds <= 0L) return
+        val todayKey = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(java.util.Date())
+        update { current ->
+            val nextDaily = current.dailyReadingSeconds.toMutableMap()
+            nextDaily[todayKey] = (nextDaily[todayKey] ?: 0L) + seconds
+            // Prune entries older than 90 days so library.json stays lean
+            if (nextDaily.size > 90) {
+                val keepKeys = nextDaily.keys.sortedDescending().take(90).toSet()
+                nextDaily.keys.retainAll(keepKeys)
+            }
+            val streak = computeCurrentStreakDays(nextDaily)
+            current.copy(
+                totalReadingSeconds = current.totalReadingSeconds + seconds,
+                dailyReadingSeconds = nextDaily,
+                longestStreakDays = maxOf(current.longestStreakDays, streak)
+            )
+        }
+    }
+
     suspend fun renameCategory(categoryId: String, name: String) {
         val trimmed = name.trim().take(60)
         if (trimmed.isBlank()) return
@@ -663,12 +713,16 @@ class KizunaRepository(private val context: Context) {
             }
         }
         val imported = gson.fromJson(stored.toString(), PersistedState::class.java)
-        val count = imported.library.size
+        val cleanedLib = imported.library.map { m ->
+            if (m.remoteId != null && m.remoteId.isBlank()) m.copy(remoteId = null) else m
+        }
+        val count = cleanedLib.size
         mutex.withLock {
             val next = imported.copy(
+                library = cleanedLib,
                 settings = migrateSettings(imported.settings),
                 seeded = true,
-                version = 2,
+                version = maxOf(imported.version, 3),
                 lastBackupAt = System.currentTimeMillis()
             )
             _state.value = next
@@ -865,6 +919,27 @@ class KizunaRepository(private val context: Context) {
     companion object {
         const val CAT_MANGA_ID = "cat-manga"
         const val CAT_NOVELS_ID = "cat-novels"
+
+        fun computeCurrentStreakDays(dailySeconds: Map<String, Long>): Int {
+            if (dailySeconds.isEmpty()) return 0
+            val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            val cal = java.util.Calendar.getInstance()
+            val todayKey = fmt.format(cal.time)
+            if ((dailySeconds[todayKey] ?: 0L) <= 0L) {
+                cal.add(java.util.Calendar.DAY_OF_YEAR, -1)
+            }
+            var streak = 0
+            while (streak < 365) {
+                val key = fmt.format(cal.time)
+                if ((dailySeconds[key] ?: 0L) > 0L) {
+                    streak++
+                    cal.add(java.util.Calendar.DAY_OF_YEAR, -1)
+                } else {
+                    break
+                }
+            }
+            return streak
+        }
 
         private val DEMO_MANGA_IDS = setOf("demo-wisteria", "demo-lab", "demo-sketchbook")
 

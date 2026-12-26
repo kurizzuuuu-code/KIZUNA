@@ -211,6 +211,7 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                 onAddCategory = { name, onCreated -> vm.addCategory(name, onCreated) },
                                 onRestoreBuiltInCategory = { kind, onCreated -> vm.restoreBuiltInCategory(kind, onCreated) },
                                 onRenameCategory = { id, name -> vm.renameCategory(id, name) },
+                                onMoveCategory = { id, delta -> vm.moveCategory(id, delta) },
                                 onDeleteCategory = { id -> vm.deleteCategory(id) },
                                 onSetCategories = { ids, add, remove -> vm.setMangasCategories(ids, add, remove) },
                                 onMarkRead = { ids -> vm.markMangasRead(ids, true) },

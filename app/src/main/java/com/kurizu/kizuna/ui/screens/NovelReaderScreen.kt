@@ -231,6 +231,14 @@ fun NovelReaderScreen(
     var ttsError by remember { mutableStateOf<String?>(null) }
     var showTtsTune by remember { mutableStateOf(false) }
 
+    // Track real reading duration for Stats & Streak Dashboard
+    LaunchedEffect(manga.id, chapter.id) {
+        while (true) {
+            delay(15_000L)
+            vm.recordReadingSeconds(15L)
+        }
+    }
+
     // Live clock & phone battery percentage for the Moon+ Reader mini bottom bar
     var clockText by remember { mutableStateOf("") }
     var batteryPct by remember { mutableIntStateOf(-1) }

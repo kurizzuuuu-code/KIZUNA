@@ -122,6 +122,7 @@ fun LibraryScreen(
     onAddCategory: (String, (Category) -> Unit) -> Unit = { _, _ -> },
     onRestoreBuiltInCategory: (String, (Category) -> Unit) -> Unit = { _, _ -> },
     onRenameCategory: (String, String) -> Unit = { _, _ -> },
+    onMoveCategory: (String, Int) -> Unit = { _, _ -> },
     onDeleteCategory: (String) -> Unit = {},
     onSetCategories: (Set<String>, Set<String>, Set<String>) -> Unit = { _, _, _ -> },
     onMarkRead: (Set<String>) -> Unit = {},
@@ -648,8 +649,12 @@ fun LibraryScreen(
     }
 
     editingCategory?.let { cat ->
+        val idx = sortedCategories.indexOfFirst { it.id == cat.id }
         EditCategoryTabDialog(
             category = cat,
+            canMoveLeft = idx > 0,
+            canMoveRight = idx in 0 until sortedCategories.lastIndex,
+            onMove = { delta -> onMoveCategory(cat.id, delta) },
             onRename = { newName ->
                 onRenameCategory(cat.id, newName)
                 editingCategory = null
@@ -1303,6 +1308,9 @@ private fun NewCategoryDialog(
 @Composable
 private fun EditCategoryTabDialog(
     category: Category,
+    canMoveLeft: Boolean = false,
+    canMoveRight: Boolean = false,
+    onMove: (Int) -> Unit = {},
     onRename: (String) -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit
@@ -1327,7 +1335,7 @@ private fun EditCategoryTabDialog(
                     .fillMaxWidth()
             ) {
                 Text(
-                    "Rename or remove “${category.name}”. Your titles stay safe in All.",
+                    "Rename, reorder, or delete “${category.name}”. Your titles stay safe in All.",
                     fontFamily = QuicksandFamily,
                     fontSize = 12.sp,
                     color = palette.cardTextSoft
@@ -1341,7 +1349,24 @@ private fun EditCategoryTabDialog(
                         if (name.trim().isNotBlank()) onRename(name.trim())
                     }
                 )
-                Spacer(Modifier.height(14.dp))
+                if (canMoveLeft || canMoveRight) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PixelButton(
+                            text = "← move left",
+                            accent = Mist,
+                            enabled = canMoveLeft,
+                            modifier = Modifier.weight(1f)
+                        ) { onMove(-1) }
+                        PixelButton(
+                            text = "move right →",
+                            accent = Mist,
+                            enabled = canMoveRight,
+                            modifier = Modifier.weight(1f)
+                        ) { onMove(1) }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PixelButton("delete", icon = Icons.Default.Delete, accent = PinkHot, modifier = Modifier.weight(1f)) {
                         onDelete()

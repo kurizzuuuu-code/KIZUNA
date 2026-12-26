@@ -154,6 +154,8 @@ fun NovelWriterScreen(
     var showTypography by remember { mutableStateOf(false) }
     var showNotesSheet by remember { mutableStateOf(false) }
     var showAiSheet by remember { mutableStateOf(false) }
+    var showGoalsDialog by remember { mutableStateOf(false) }
+    var projectWordCount by remember(manga.id) { mutableStateOf(0) }
     var editingNote by remember { mutableStateOf<StoryNote?>(null) }
     var creatingNote by remember { mutableStateOf(false) }
     var chapterToDelete by remember { mutableStateOf<Chapter?>(null) }
@@ -162,6 +164,16 @@ fun NovelWriterScreen(
         ActivityResultContracts.CreateDocument("text/plain")
     ) { uri ->
         uri?.let { vm.exportStudioNovelTxt(manga.id, it) }
+    }
+    val mdExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        uri?.let { vm.exportStudioNovelMarkdown(manga.id, it) }
+    }
+    val docxExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    ) { uri ->
+        uri?.let { vm.exportStudioNovelDocx(manga.id, it) }
     }
     val epubExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/epub+zip")
@@ -255,7 +267,9 @@ fun NovelWriterScreen(
                 divider = Color(0xFF353742),
                 accent = accent
             )
-            "black" -> if (settings.themeMode == "dark") {
+            "black" -> if (settings.themeMode == "dark" || settings.themeMode == "amoled" ||
+                (settings.themeMode == "custom" && settings.customThemeDark)
+            ) {
                 WriterCanvasColors(
                     bg = Color(0xFF14111A),
                     surface = Color(0xFF1F1A29),
@@ -535,16 +549,45 @@ fun NovelWriterScreen(
                     .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(Modifier.weight(1f)) {
+                val chapterGoal = manga.chapterWordGoal.coerceAtLeast(100)
+                val chapterPct = (wordCount.toFloat() / chapterGoal.toFloat()).coerceIn(0f, 1f)
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            if (dirty) flushSave(silent = true)
+                            showGoalsDialog = true
+                        }
+                        .padding(vertical = 2.dp, horizontal = 2.dp)
+                ) {
                     Text(
-                        "$wordCount word${if (wordCount == 1) "" else "s"} · ~$readMins min",
+                        "$wordCount / $chapterGoal w · ~$readMins min",
                         fontFamily = QuicksandFamily,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 12.sp,
-                        color = canvas.text
+                        color = if (wordCount >= chapterGoal) Color(0xFF34C759) else canvas.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                    Spacer(Modifier.height(3.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth(0.85f)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(canvas.divider)
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(chapterPct)
+                                .height(4.dp)
+                                .background(if (wordCount >= chapterGoal) Color(0xFF34C759) else canvas.accent)
+                        )
+                    }
+                    Spacer(Modifier.height(2.dp))
                     Text(
-                        "$charCount chars",
+                        "$charCount chars · tap for goals",
                         fontFamily = QuicksandFamily,
                         fontSize = 10.sp,
                         color = canvas.muted
@@ -819,6 +862,36 @@ fun NovelWriterScreen(
                             epubExportLauncher.launch("$safeName.epub")
                         }
                         CleanPillButton(
+                            label = "Export .docx",
+                            icon = Icons.Default.FileDownload,
+                            bg = canvas.surface,
+                            fg = canvas.text,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (dirty) flushSave(silent = true)
+                            showChaptersSheet = false
+                            val safeName = manga.title.replace(Regex("[^a-zA-Z0-9._ -]"), "").ifBlank { "novel" }
+                            docxExportLauncher.launch("$safeName.docx")
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CleanPillButton(
+                            label = "Export .md",
+                            icon = Icons.Default.FileDownload,
+                            bg = canvas.surface,
+                            fg = canvas.text,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (dirty) flushSave(silent = true)
+                            showChaptersSheet = false
+                            val safeName = manga.title.replace(Regex("[^a-zA-Z0-9._ -]"), "").ifBlank { "novel" }
+                            mdExportLauncher.launch("$safeName.md")
+                        }
+                        CleanPillButton(
                             label = "Export .txt",
                             icon = Icons.Default.FileDownload,
                             bg = canvas.surface,
@@ -834,6 +907,26 @@ fun NovelWriterScreen(
                 }
             }
         }
+    }
+
+    // Word-count goals & milestones dialog
+    if (showGoalsDialog) {
+        LaunchedEffect(showGoalsDialog, manga.chapters, wordCount) {
+            projectWordCount = vm.computeStudioTotalWords(manga.id)
+        }
+        WordGoalsDialog(
+            mangaTitle = manga.title,
+            currentChapterWords = wordCount,
+            totalProjectWords = maxOf(projectWordCount, wordCount),
+            initialProjectGoal = manga.wordGoal,
+            initialChapterGoal = manga.chapterWordGoal,
+            canvas = canvas,
+            onSave = { pGoal, cGoal ->
+                vm.updateStudioWordGoals(manga.id, pGoal, cGoal)
+                showGoalsDialog = false
+            },
+            onDismiss = { showGoalsDialog = false }
+        )
     }
 
     // Delete chapter confirmation
@@ -2157,6 +2250,272 @@ private fun GeminiCoWriterDialog(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WordGoalsDialog(
+    mangaTitle: String,
+    currentChapterWords: Int,
+    totalProjectWords: Int,
+    initialProjectGoal: Int,
+    initialChapterGoal: Int,
+    canvas: WriterCanvasColors,
+    onSave: (projectGoal: Int, chapterGoal: Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var projText by remember(initialProjectGoal) { mutableStateOf(initialProjectGoal.toString()) }
+    var chapText by remember(initialChapterGoal) { mutableStateOf(initialChapterGoal.toString()) }
+    val projGoal = projText.toIntOrNull()?.coerceIn(500, 500_000) ?: initialProjectGoal.coerceAtLeast(500)
+    val chapGoal = chapText.toIntOrNull()?.coerceIn(100, 50_000) ?: initialChapterGoal.coerceAtLeast(100)
+    val projPct = (totalProjectWords.toFloat() / projGoal.toFloat()).coerceIn(0f, 1f)
+    val chapPct = (currentChapterWords.toFloat() / chapGoal.toFloat()).coerceIn(0f, 1f)
+    val milestones = listOf(
+        1_000 to "1k",
+        5_000 to "5k",
+        10_000 to "10k",
+        25_000 to "25k",
+        50_000 to "50k",
+        100_000 to "100k"
+    )
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = canvas.bg,
+            tonalElevation = 6.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp)
+                .widthIn(max = 420.dp)
+                .border(1.dp, canvas.divider, RoundedCornerShape(20.dp))
+        ) {
+            Column(
+                Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Word Goals & Milestones",
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                            color = canvas.text
+                        )
+                        Text(
+                            mangaTitle,
+                            fontFamily = QuicksandFamily,
+                            fontSize = 12.sp,
+                            color = canvas.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close", tint = canvas.muted)
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                // Project progress
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(canvas.surface)
+                        .padding(12.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Project Total",
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = canvas.text,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            "$totalProjectWords / $projGoal words (${(projPct * 100).toInt()}%)",
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            color = if (totalProjectWords >= projGoal) Color(0xFF34C759) else canvas.accent
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(canvas.divider)
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(projPct)
+                                .height(8.dp)
+                                .background(if (totalProjectWords >= projGoal) Color(0xFF34C759) else canvas.accent)
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "This Chapter",
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = canvas.text,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            "$currentChapterWords / $chapGoal words (${(chapPct * 100).toInt()}%)",
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            color = if (currentChapterWords >= chapGoal) Color(0xFF34C759) else canvas.accent
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(canvas.divider)
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(chapPct)
+                                .height(8.dp)
+                                .background(if (currentChapterWords >= chapGoal) Color(0xFF34C759) else canvas.accent)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "Milestones",
+                    fontFamily = QuicksandFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    color = canvas.text
+                )
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    milestones.forEach { (target, label) ->
+                        val reached = totalProjectWords >= target
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (reached) Color(0xFF34C759).copy(alpha = 0.16f) else canvas.surface)
+                                .border(
+                                    1.dp,
+                                    if (reached) Color(0xFF34C759) else canvas.divider,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable { projText = target.toString() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (reached) {
+                                Icon(Icons.Default.Check, null, tint = Color(0xFF34C759), modifier = Modifier.size(13.dp))
+                            }
+                            Text(
+                                "$label words",
+                                fontFamily = QuicksandFamily,
+                                fontWeight = if (reached) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 11.sp,
+                                color = if (reached) Color(0xFF34C759) else canvas.muted
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "Customize Goals",
+                    fontFamily = QuicksandFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    color = canvas.text
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Project goal", fontFamily = QuicksandFamily, fontSize = 11.sp, color = canvas.muted)
+                        Spacer(Modifier.height(4.dp))
+                        BasicTextField(
+                            value = projText,
+                            onValueChange = { v -> projText = v.filter { it.isDigit() }.take(6) },
+                            singleLine = true,
+                            cursorBrush = SolidColor(canvas.accent),
+                            textStyle = TextStyle(
+                                fontFamily = QuicksandFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = canvas.text
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(canvas.surface)
+                                .border(1.dp, canvas.divider, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text("Chapter goal", fontFamily = QuicksandFamily, fontSize = 11.sp, color = canvas.muted)
+                        Spacer(Modifier.height(4.dp))
+                        BasicTextField(
+                            value = chapText,
+                            onValueChange = { v -> chapText = v.filter { it.isDigit() }.take(5) },
+                            singleLine = true,
+                            cursorBrush = SolidColor(canvas.accent),
+                            textStyle = TextStyle(
+                                fontFamily = QuicksandFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = canvas.text
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(canvas.surface)
+                                .border(1.dp, canvas.divider, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CleanPillButton(
+                        label = "Cancel",
+                        bg = canvas.surface,
+                        fg = canvas.text,
+                        modifier = Modifier.weight(1f),
+                        onClick = onDismiss
+                    )
+                    CleanPillButton(
+                        label = "Save Goals",
+                        icon = Icons.Default.Check,
+                        bg = canvas.accent,
+                        fg = Color.White,
+                        modifier = Modifier.weight(1f)
+                    ) { onSave(projGoal, chapGoal) }
                 }
             }
         }

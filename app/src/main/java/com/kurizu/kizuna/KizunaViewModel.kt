@@ -202,6 +202,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             extensionManager.reloadInstalled()
             registerLibraryCoverHeaders()
             LibraryUpdateWorker.schedule(getApplication(), state.value.settings)
+            com.kurizu.kizuna.data.AutoBackupWorker.schedule(getApplication(), state.value.settings)
             maybeAutoUpdate()
             checkForAppUpdate(silent = true)
         }
@@ -500,7 +501,80 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             if (prev.autoUpdateLibrary != next.autoUpdateLibrary || prev.updateInterval != next.updateInterval) {
                 LibraryUpdateWorker.schedule(getApplication(), next)
             }
+            if (prev.autoBackupInterval != next.autoBackupInterval) {
+                com.kurizu.kizuna.data.AutoBackupWorker.schedule(getApplication(), next)
+            }
         }
+    }
+
+    fun recordReadingSeconds(seconds: Long) {
+        if (seconds <= 0L || state.value.settings.incognito) return
+        viewModelScope.launch {
+            repo.recordReadingSeconds(seconds)
+        }
+    }
+
+    fun runAutoBackupNow(onDone: (List<File>) -> Unit = {}) {
+        viewModelScope.launch {
+            _busy.value = "saving local backup..."
+            try {
+                val maxFiles = state.value.settings.autoBackupMaxFiles
+                val file = com.kurizu.kizuna.data.AutoBackupWorker.performBackup(getApplication(), repo, maxFiles)
+                onDone(com.kurizu.kizuna.data.AutoBackupWorker.listBackups(getApplication()))
+                _message.emit("Saved backup ${file.name} ♡")
+            } catch (t: Throwable) {
+                _message.emit(friendlyError(t))
+            } finally {
+                _busy.value = null
+            }
+        }
+    }
+
+    fun listAutoBackups(): List<File> =
+        com.kurizu.kizuna.data.AutoBackupWorker.listBackups(getApplication())
+
+    fun restoreAutoBackup(file: File) {
+        viewModelScope.launch {
+            _busy.value = "restoring auto-backup..."
+            try {
+                val text = withContext(Dispatchers.IO) { file.readText(Charsets.UTF_8) }
+                val count = repo.importJson(text)
+                refreshStorage()
+                _message.emit("Restored $count title${if (count == 1) "" else "s"} from ${file.name} ♡")
+            } catch (t: Throwable) {
+                _message.emit(friendlyError(t))
+            } finally {
+                _busy.value = null
+            }
+        }
+    }
+
+    fun resolveDefaultCategoriesForAdd(isNovel: Boolean): List<String> {
+        val s = state.value.settings
+        val cats = state.value.categories
+        return when (s.defaultCategoryId) {
+            "none" -> emptyList()
+            "" -> {
+                val match = if (isNovel) {
+                    cats.firstOrNull {
+                        it.id == KizunaRepository.CAT_NOVELS_ID ||
+                            it.name.equals("Novels", ignoreCase = true) ||
+                            it.name.equals("Novel", ignoreCase = true)
+                    }
+                } else {
+                    cats.firstOrNull {
+                        it.id == KizunaRepository.CAT_MANGA_ID ||
+                            it.name.equals("Manga", ignoreCase = true)
+                    }
+                }
+                listOfNotNull(match?.id)
+            }
+            else -> cats.firstOrNull { it.id == s.defaultCategoryId }?.let { listOf(it.id) } ?: emptyList()
+        }
+    }
+
+    fun moveCategory(categoryId: String, delta: Int) {
+        viewModelScope.launch { repo.moveCategory(categoryId, delta) }
     }
 
     // -------------------------------------------------------------- categories
@@ -2785,6 +2859,11 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             val cleanTags = (listOf("Light Novel", "Original") + tags.map { it.trim() }.filter { it.isNotBlank() })
                 .distinctBy { it.lowercase() }
                 .take(10)
+            val novelCat = state.value.categories.firstOrNull {
+                it.id == KizunaRepository.CAT_NOVELS_ID ||
+                    it.name.equals("Novels", ignoreCase = true) ||
+                    it.name.equals("Novel", ignoreCase = true)
+            }
             val novel = Manga(
                 id = mangaId,
                 title = cleanTitle,
@@ -2796,7 +2875,8 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 tags = cleanTags,
                 chapters = listOf(firstChapter),
                 addedAt = now,
-                latestAt = now
+                latestAt = now,
+                categoryIds = listOfNotNull(novelCat?.id)
             )
             repo.addManga(novel)
             refreshStorage()
@@ -2974,6 +3054,73 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 _busy.value = null
             }
         }
+    }
+
+    fun exportStudioNovelMarkdown(mangaId: String, uri: Uri) {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            _busy.value = "exporting markdown..."
+            try {
+                withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { stream ->
+                        com.kurizu.kizuna.data.NovelExporter.exportMarkdown(manga, stream)
+                    } ?: throw IOException("Could not open export destination.")
+                }
+                _message.emit("Exported “${manga.title}.md” ♡")
+            } catch (t: Throwable) {
+                _message.emit(friendlyError(t))
+            } finally {
+                _busy.value = null
+            }
+        }
+    }
+
+    fun exportStudioNovelDocx(mangaId: String, uri: Uri) {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            _busy.value = "exporting Word (.docx)..."
+            try {
+                withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { stream ->
+                        com.kurizu.kizuna.data.NovelExporter.exportDocx(manga, stream)
+                    } ?: throw IOException("Could not open export destination.")
+                }
+                _message.emit("Exported “${manga.title}.docx” ♡")
+            } catch (t: Throwable) {
+                _message.emit(friendlyError(t))
+            } finally {
+                _busy.value = null
+            }
+        }
+    }
+
+    fun updateStudioWordGoals(mangaId: String, wordGoal: Int, chapterWordGoal: Int) {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            repo.replaceManga(
+                manga.copy(
+                    wordGoal = wordGoal.coerceIn(500, 500_000),
+                    chapterWordGoal = chapterWordGoal.coerceIn(100, 50_000)
+                )
+            )
+            _message.emit("Word goals updated ♡")
+        }
+    }
+
+    suspend fun computeStudioTotalWords(mangaId: String): Int = withContext(Dispatchers.IO) {
+        val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@withContext 0
+        var total = 0
+        manga.chapters.forEach { ch ->
+            val path = ch.pages.firstOrNull() ?: return@forEach
+            val file = File(path)
+            if (file.isFile) {
+                val text = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("").trim()
+                if (text.isNotEmpty()) {
+                    total += text.split(Regex("\\s+")).size
+                }
+            }
+        }
+        total
     }
 
     fun addStudioChapterImage(mangaId: String, uri: Uri, onSaved: (String) -> Unit) {

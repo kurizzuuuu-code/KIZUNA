@@ -654,7 +654,23 @@ private fun SourceList(
                                     }
                                 },
                                 onAdd = {
-                                    pendingGlobalAdd = listOf(res.sourceId to item)
+                                    if (state.settings.askCategoryOnAdd) {
+                                        pendingGlobalAdd = listOf(res.sourceId to item)
+                                    } else {
+                                        val cats = vm.resolveDefaultCategoriesForAdd(res.sourceId.startsWith("novel:"))
+                                        when {
+                                            res.sourceId == "mangadex" ->
+                                                vm.addRemote(item, cats) { id -> onOpenManga(id) }
+                                            res.sourceId.startsWith("novel:") ->
+                                                vm.addNovelManga(res.sourceId, item, cats) { id -> onOpenManga(id) }
+                                            else -> {
+                                                val sid = res.sourceId.removePrefix("ext:").toLongOrNull()
+                                                if (sid != null) {
+                                                    vm.addExtensionManga(sid, item, cats) { id -> onOpenManga(id) }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             )
                         }
@@ -853,7 +869,23 @@ private fun SourceList(
             onOpenWebView = onOpenWebView,
             onAdd = {
                 selectedGlobal = null
-                pendingGlobalAdd = listOf(res.sourceId to item)
+                if (state.settings.askCategoryOnAdd) {
+                    pendingGlobalAdd = listOf(res.sourceId to item)
+                } else {
+                    val cats = vm.resolveDefaultCategoriesForAdd(res.sourceId.startsWith("novel:"))
+                    when {
+                        res.sourceId == "mangadex" ->
+                            vm.addRemote(item, cats) { id -> onOpenManga(id) }
+                        res.sourceId.startsWith("novel:") ->
+                            vm.addNovelManga(res.sourceId, item, cats) { id -> onOpenManga(id) }
+                        else -> {
+                            val sid = res.sourceId.removePrefix("ext:").toLongOrNull()
+                            if (sid != null) {
+                                vm.addExtensionManga(sid, item, cats) { id -> onOpenManga(id) }
+                            }
+                        }
+                    }
+                }
             }
         )
     }
@@ -1354,7 +1386,16 @@ private fun SourceBrowser(
                     }
                 },
                 onAdd = {
-                    pendingSourceAdd = listOf(item)
+                    if (state.settings.askCategoryOnAdd) {
+                        pendingSourceAdd = listOf(item)
+                    } else {
+                        val cats = vm.resolveDefaultCategoriesForAdd(novelMode)
+                        when {
+                            novelMode -> vm.addNovelManga(activeSourceId, item, cats) { id -> onOpenManga(id) }
+                            extensionMode && sourceId != null -> vm.addExtensionManga(sourceId, item, cats) { id -> onOpenManga(id) }
+                            else -> vm.addRemote(item, cats) { id -> onOpenManga(id) }
+                        }
+                    }
                 }
             )
         }
@@ -1487,7 +1528,16 @@ private fun SourceBrowser(
             onAdd = {
                 val target = item
                 selected = null
-                pendingSourceAdd = listOf(target)
+                if (state.settings.askCategoryOnAdd) {
+                    pendingSourceAdd = listOf(target)
+                } else {
+                    val cats = vm.resolveDefaultCategoriesForAdd(novelMode)
+                    when {
+                        novelMode -> vm.addNovelManga(activeSourceId, target, cats) { id -> onOpenManga(id) }
+                        extensionMode && sourceId != null -> vm.addExtensionManga(sourceId, target, cats) { id -> onOpenManga(id) }
+                        else -> vm.addRemote(target, cats) { id -> onOpenManga(id) }
+                    }
+                }
             }
         )
     }
