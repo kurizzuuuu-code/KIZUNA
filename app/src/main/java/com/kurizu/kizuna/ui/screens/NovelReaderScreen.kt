@@ -61,6 +61,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -122,6 +123,7 @@ import com.kurizu.kizuna.KizunaViewModel
 import com.kurizu.kizuna.data.Bookmark
 import com.kurizu.kizuna.data.Chapter
 import com.kurizu.kizuna.data.Manga
+import com.kurizu.kizuna.data.NovelTranslator
 import com.kurizu.kizuna.data.NovelTtsEngine
 import com.kurizu.kizuna.data.Settings
 import com.kurizu.kizuna.ui.components.IconButtonPixel
@@ -230,6 +232,48 @@ fun NovelReaderScreen(
     var ttsBlockIdx by remember(chapter.id) { mutableIntStateOf(-1) }
     var ttsError by remember { mutableStateOf<String?>(null) }
     var showTtsTune by remember { mutableStateOf(false) }
+    var showTranslateDialog by remember { mutableStateOf(false) }
+    var translatedByChapter by remember(manga.id, settings.novelTranslateSource) {
+        mutableStateOf<Map<String, Pair<String, List<String>>>>(emptyMap())
+    }
+    var translateStatus by remember { mutableStateOf<String?>(null) }
+    var translateError by remember { mutableStateOf<String?>(null) }
+    var translateRetryTick by remember { mutableIntStateOf(0) }
+
+    // Translate any loaded chapters offline (Korean / Chinese -> English) when enabled
+    LaunchedEffect(
+        loadedChapters,
+        settings.novelTranslateEnabled,
+        settings.novelTranslateSource,
+        translateRetryTick
+    ) {
+        if (!settings.novelTranslateEnabled) {
+            translateStatus = null
+            translateError = null
+            return@LaunchedEffect
+        }
+        translateError = null
+        val pending = loadedChapters.filter { it.chapter.id !in translatedByChapter }
+        for (loaded in pending) {
+            val res = runCatching {
+                NovelTranslator.translateChapter(
+                    context = context,
+                    mangaId = manga.id,
+                    chapterId = loaded.chapter.id,
+                    blocks = loaded.blocks,
+                    requestedLang = settings.novelTranslateSource,
+                    onProgress = { _, _, status -> translateStatus = status }
+                )
+            }
+            res.onSuccess { pair ->
+                translatedByChapter = translatedByChapter + (loaded.chapter.id to pair)
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                translateError = err.message ?: "Offline translation failed."
+            }
+        }
+        translateStatus = null
+    }
 
     // Track real reading duration for Stats & Streak Dashboard
     LaunchedEffect(manga.id, chapter.id) {
@@ -360,10 +404,21 @@ fun NovelReaderScreen(
         return
     }
 
+    val displayChapters = remember(loadedChapters, translatedByChapter, settings.novelTranslateEnabled) {
+        if (!settings.novelTranslateEnabled) {
+            loadedChapters
+        } else {
+            loadedChapters.map { loaded ->
+                val tr = translatedByChapter[loaded.chapter.id]?.second
+                if (tr != null && tr.size == loaded.blocks.size) loaded.copy(blocks = tr) else loaded
+            }
+        }
+    }
+
     // Flatten all loaded chapters into a single continuous feed
-    val feedItems = remember(loadedChapters) {
+    val feedItems = remember(displayChapters) {
         buildList {
-            loadedChapters.forEachIndexed { chIdx, loaded ->
+            displayChapters.forEachIndexed { chIdx, loaded ->
                 val ch = loaded.chapter
                 val total = loaded.blocks.size
                 add(NovelFeedItem.ChapterHeader(ch, isFirst = chIdx == 0, totalBlocks = total))
@@ -418,7 +473,7 @@ fun NovelReaderScreen(
 
     key(chapter.id) {
         val isHorizontal = settings.novelReadingMode == "horizontal"
-        val firstBlocks = loadedChapters.firstOrNull()?.blocks.orEmpty()
+        val firstBlocks = displayChapters.firstOrNull()?.blocks.orEmpty()
         val firstBlocksCount = firstBlocks.size
         val startIdx = if (chapter.lastPage > 0) {
             (chapter.lastPage + 1).coerceIn(0, firstBlocksCount)
@@ -1265,6 +1320,14 @@ fun NovelReaderScreen(
                             Spacer(Modifier.width(5.dp))
                         }
                         IconButtonPixel(
+                            icon = Icons.Default.Translate,
+                            contentDescription = "Offline Translate (KR/CN -> EN)",
+                            accent = if (settings.novelTranslateEnabled) LocalAccent.current else Mist,
+                            size = 34.dp,
+                            onClick = { showTranslateDialog = true }
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        IconButtonPixel(
                             icon = Icons.Default.Headphones,
                             contentDescription = "Audiobook (TTS)",
                             accent = if (ttsVisible || ttsPlaying) LocalAccent.current else Mist,
@@ -1378,6 +1441,39 @@ fun NovelReaderScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // Subtle non-blocking offline translation progress / status pill
+            if (translateStatus != null || translateError != null) {
+                val palette = LocalKizunaPalette.current
+                Row(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = if (chrome || showSearch) 66.dp else 10.dp, start = 16.dp, end = 16.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.cardBg.copy(alpha = 0.95f))
+                        .border(2.dp, if (translateError != null) PinkHot else palette.border, RoundedCornerShape(10.dp))
+                        .clickable { showTranslateDialog = true }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Translate,
+                        contentDescription = null,
+                        tint = if (translateError != null) PinkHot else LocalAccent.current,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        translateError ?: translateStatus.orEmpty(),
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 7.sp,
+                        color = if (translateError != null) PinkHot else palette.cardText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
@@ -1544,6 +1640,31 @@ fun NovelReaderScreen(
                 }
             }
         }
+    }
+
+    // Offline ML Kit Translation (Korean / Chinese -> English) dialog
+    if (showTranslateDialog) {
+        NovelTranslateDialog(
+            enabled = settings.novelTranslateEnabled,
+            sourceLang = settings.novelTranslateSource,
+            detectedLang = translatedByChapter[chapter.id]?.first,
+            statusMessage = translateStatus,
+            errorMessage = translateError,
+            onToggleEnabled = { on ->
+                vm.updateSettings { it.copy(novelTranslateEnabled = on) }
+                if (on) translateRetryTick++
+            },
+            onSelectSource = { lang ->
+                vm.updateSettings { it.copy(novelTranslateSource = lang) }
+                if (settings.novelTranslateEnabled) translateRetryTick++
+            },
+            onClearCache = {
+                NovelTranslator.clearCacheForManga(context, manga.id)
+                translatedByChapter = emptyMap()
+                if (settings.novelTranslateEnabled) translateRetryTick++
+            },
+            onDismiss = { showTranslateDialog = false }
+        )
     }
 
     // Moon+ Reader Visual Options dialog
@@ -1938,5 +2059,236 @@ private fun NovelInlineIllustration(
             },
             modifier = boxMod
         )
+    }
+}
+
+@Composable
+private fun NovelTranslateDialog(
+    enabled: Boolean,
+    sourceLang: String,
+    detectedLang: String?,
+    statusMessage: String?,
+    errorMessage: String?,
+    onToggleEnabled: (Boolean) -> Unit,
+    onSelectSource: (String) -> Unit,
+    onClearCache: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalKizunaPalette.current
+    val scope = rememberCoroutineScope()
+    var downloaded by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var busyLang by remember { mutableStateOf<String?>(null) }
+    var packError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        downloaded = NovelTranslator.downloadedModels()
+    }
+
+    Dialog(
+        onDismissRequest = { if (busyLang == null) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            WindowCard(
+                title = "translate.novel",
+                badge = if (enabled) "offline on" else "off",
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+            ) {
+                Column(
+                    Modifier
+                        .heightIn(max = 520.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        "100% offline on-device Korean & Chinese → English novel text translation (powered by ML Kit). Translated chapters are cached locally.",
+                        fontFamily = QuicksandFamily,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = palette.cardTextSoft
+                    )
+
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (enabled) LocalAccent.current.copy(alpha = 0.16f) else palette.chipBg)
+                            .border(
+                                2.dp,
+                                if (enabled) LocalAccent.current else palette.border,
+                                RoundedCornerShape(12.dp)
+                            )
+                            .clickable { onToggleEnabled(!enabled) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                if (enabled) "Showing English translation" else "Showing original text",
+                                fontFamily = QuicksandFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                color = palette.cardText
+                            )
+                            Text(
+                                when {
+                                    statusMessage != null -> statusMessage
+                                    detectedLang == NovelTranslator.LANG_KOREAN -> "Detected: Korean (한국어 → EN)"
+                                    detectedLang == NovelTranslator.LANG_CHINESE -> "Detected: Chinese (中文 → EN)"
+                                    detectedLang == "en" -> "This chapter is already in English"
+                                    else -> "Tap to toggle translated vs original"
+                                },
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 7.sp,
+                                color = palette.cardTextSoft
+                            )
+                        }
+                        KizunaChip(
+                            text = if (enabled) "on" else "off",
+                            selected = enabled
+                        ) { onToggleEnabled(!enabled) }
+                    }
+
+                    if (errorMessage != null || packError != null) {
+                        Text(
+                            packError ?: errorMessage.orEmpty(),
+                            fontFamily = QuicksandFamily,
+                            fontSize = 12.sp,
+                            color = PinkHot
+                        )
+                    }
+
+                    Text(
+                        "source language",
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 8.sp,
+                        color = palette.cardTextSoft
+                    )
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            NovelTranslator.LANG_AUTO to "auto (kr/cn)",
+                            NovelTranslator.LANG_KOREAN to "korean (한국어)",
+                            NovelTranslator.LANG_CHINESE to "chinese (中文)"
+                        ).forEach { (code, label) ->
+                            KizunaChip(
+                                text = label,
+                                selected = sourceLang == code
+                            ) { onSelectSource(code) }
+                        }
+                    }
+
+                    Text(
+                        "offline language packs (~30 MB each)",
+                        fontFamily = SilkscreenFamily,
+                        fontSize = 8.sp,
+                        color = palette.cardTextSoft
+                    )
+
+                    listOf(
+                        Triple(NovelTranslator.LANG_KOREAN, "Korean → English", "한국어 · Hangul webnovels"),
+                        Triple(NovelTranslator.LANG_CHINESE, "Chinese → English", "中文 · Xianxia / Wuxia / CN raws")
+                    ).forEach { (code, title, sub) ->
+                        val isReady = code in downloaded
+                        val isBusy = busyLang == code
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.chipBg)
+                                .border(1.5.dp, palette.border, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    title,
+                                    fontFamily = QuicksandFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = palette.cardText
+                                )
+                                Text(
+                                    if (isBusy) "downloading offline pack..."
+                                    else if (isReady) "$sub · ready offline"
+                                    else "$sub · not downloaded",
+                                    fontFamily = QuicksandFamily,
+                                    fontSize = 11.sp,
+                                    color = if (isReady) LocalAccent.current else palette.cardTextSoft
+                                )
+                            }
+                            if (isBusy) {
+                                Text(
+                                    "...",
+                                    fontFamily = SilkscreenFamily,
+                                    fontSize = 9.sp,
+                                    color = LocalAccent.current
+                                )
+                            } else if (isReady) {
+                                IconButtonPixel(
+                                    icon = Icons.Default.Delete,
+                                    contentDescription = "Delete $title pack",
+                                    accent = Mist,
+                                    size = 30.dp
+                                ) {
+                                    if (busyLang != null) return@IconButtonPixel
+                                    busyLang = code
+                                    packError = null
+                                    scope.launch {
+                                        runCatching { NovelTranslator.deleteModel(code) }
+                                            .onFailure { packError = it.message ?: "Failed to delete pack." }
+                                        downloaded = NovelTranslator.downloadedModels()
+                                        busyLang = null
+                                    }
+                                }
+                            } else {
+                                IconButtonPixel(
+                                    icon = Icons.Default.Download,
+                                    contentDescription = "Download $title pack",
+                                    accent = if (busyLang == null) LocalAccent.current else Mist,
+                                    size = 32.dp
+                                ) {
+                                    if (busyLang != null) return@IconButtonPixel
+                                    busyLang = code
+                                    packError = null
+                                    scope.launch {
+                                        runCatching { NovelTranslator.downloadModel(code) }
+                                            .onFailure { packError = it.message ?: "Download failed. Check internet connection." }
+                                        downloaded = NovelTranslator.downloadedModels()
+                                        busyLang = null
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PixelButton(
+                            text = "re-translate",
+                            accent = Mist,
+                            enabled = busyLang == null,
+                            modifier = Modifier.weight(1f)
+                        ) { onClearCache() }
+                        PixelButton(
+                            text = "done",
+                            enabled = busyLang == null,
+                            modifier = Modifier.weight(1f)
+                        ) { onDismiss() }
+                    }
+                }
+            }
+        }
     }
 }

@@ -163,6 +163,8 @@ data class Settings(
     val novelReadingMode: String = "vertical",       // "vertical" | "horizontal"
     val novelPageTurnEffect: String = "curl",        // "curl" (Apple 3D Real Page Turn) | "slide" | "none"
     val novelPageTurnSpeed: Float = 1.0f,            // 0.5x (slow) .. 2.0x (fast)
+    val novelTranslateEnabled: Boolean = false,      // offline ML Kit novel text translation (KR/CN -> EN)
+    val novelTranslateSource: String = "auto",       // "auto" | "ko" | "zh"
 
     // --------------------------------------------------------- ai co-writer
     val geminiApiKey: String = "",
