@@ -12,17 +12,24 @@ import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
- * Light Novel text translator (Korean & Chinese -> English) supporting two modes:
- * - **Offline (ML Kit + Grammar Polish)**: 100% on-device offline translation with webnovel
- *   pre-processing (idioms, terms, quotes) and English grammar/punctuation post-processing.
+ * Light Novel text translator (Korean & Chinese -> English) supporting three modes:
+ * - **Online (Clean & Free)**: Google's full modern cloud NMT with paragraph-context batching,
+ *   no API key required, cached locally on disk for offline re-reading, with automatic ML Kit fallback.
  * - **AI Literary (Gemini)**: context-aware batch translation for fluent, natural novel prose.
+ * - **Offline (ML Kit + Grammar Polish)**: 100% on-device offline fallback with webnovel
+ *   pre-processing (idioms, terms, quotes) and English grammar/punctuation post-processing.
  *
  * Preserves inline `[[IMG:...]]` tags and caches translated chapters on disk for instant reopening.
  */
@@ -32,11 +39,21 @@ object NovelTranslator {
     const val LANG_KOREAN = "ko"
     const val LANG_CHINESE = "zh"
 
+    const val MODE_ONLINE = "online"
     const val MODE_OFFLINE = "offline"
     const val MODE_AI = "ai"
 
-    private const val CACHE_VERSION = "v2"
+    private const val CACHE_VERSION = "v3"
     private const val BLOCK_SEPARATOR = "\n<<<KIZUNA_TR_SEP>>>\n"
+    private const val ONLINE_SEP_MARKER = "|||KIZ_99|||"
+
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     private val translators = ConcurrentHashMap<String, Translator>()
 
@@ -229,9 +246,10 @@ object NovelTranslator {
             .replace(Regex("\\s+\\)"), ")")
             .replace(Regex("\\[\\s+"), "[")
             .replace(Regex("\\s+\\]"), "]")
-            .replace(Regex("\"\\s+\\.\\.\\."), "\"...")
-            .replace(Regex("\"\\s+"), "\"")
-            .replace(Regex("\\s+\""), "\"")
+            .replace(Regex("“\\s+"), "“")
+            .replace(Regex("\\s+”"), "”")
+            .replace(Regex("^\"\\s+"), "\"")
+            .replace(Regex("\\s+\"$"), "\"")
             .replace(Regex("\\.{4,}"), "...")
             .replace(Regex(" {2,}"), " ")
 
@@ -333,6 +351,7 @@ object NovelTranslator {
 
     /**
      * Translates a novel chapter's text blocks into English.
+     * - In `MODE_ONLINE`, uses Google's free cloud NMT (with automatic ML Kit fallback when offline).
      * - In `MODE_AI`, uses Gemini Literary batch translation (falling back to ML Kit if needed).
      * - In `MODE_OFFLINE`, runs 100% offline ML Kit + pre/post grammar polishing.
      * - Leaves `[[IMG:...]]` blocks and pure English paragraphs untouched.
@@ -344,7 +363,7 @@ object NovelTranslator {
         chapterId: String,
         blocks: List<String>,
         requestedLang: String,
-        mode: String = MODE_OFFLINE,
+        mode: String = MODE_ONLINE,
         geminiApiKey: String = "",
         geminiModel: String = "gemini-2.5-flash-lite",
         onProgress: (done: Int, total: Int, status: String) -> Unit = { _, _, _ -> }
@@ -360,7 +379,11 @@ object NovelTranslator {
             return@withContext ("en" to blocks)
         }
 
-        val effectiveMode = if (mode == MODE_AI && geminiApiKey.isNotBlank()) MODE_AI else MODE_OFFLINE
+        val effectiveMode = when {
+            mode == MODE_AI && geminiApiKey.isNotBlank() -> MODE_AI
+            mode == MODE_OFFLINE -> MODE_OFFLINE
+            else -> MODE_ONLINE
+        }
 
         // Fast path: disk cache hit
         val cachedFile = cacheFile(context, mangaId, chapterId, resolvedLang, effectiveMode)
@@ -371,27 +394,134 @@ object NovelTranslator {
             }
         }
 
-        val translatedBlocks = if (effectiveMode == MODE_AI) {
-            translateWithGemini(
+        var usedMode = effectiveMode
+        val translatedBlocks = when (effectiveMode) {
+            MODE_AI -> translateWithGemini(
                 blocks = blocks,
                 resolvedLang = resolvedLang,
                 apiKey = geminiApiKey,
                 model = geminiModel,
                 onProgress = onProgress
             )
-        } else {
-            translateOfflineMlKit(
+            MODE_ONLINE -> runCatching {
+                translateOnlineGoogle(
+                    blocks = blocks,
+                    resolvedLang = resolvedLang,
+                    onProgress = onProgress
+                )
+            }.getOrElse { onlineErr ->
+                // If device is offline and ML Kit pack is already downloaded, seamlessly fall back
+                if (isModelDownloaded(resolvedLang)) {
+                    usedMode = MODE_OFFLINE
+                    onProgress(0, blocks.size, "no internet · using offline pack...")
+                    translateOfflineMlKit(blocks, resolvedLang, onProgress)
+                } else {
+                    throw onlineErr
+                }
+            }
+            else -> translateOfflineMlKit(
                 blocks = blocks,
                 resolvedLang = resolvedLang,
                 onProgress = onProgress
             )
         }
 
+        val outFile = cacheFile(context, mangaId, chapterId, resolvedLang, usedMode)
         runCatching {
-            cachedFile.parentFile?.mkdirs()
-            cachedFile.writeText(translatedBlocks.joinToString(BLOCK_SEPARATOR), Charsets.UTF_8)
+            outFile.parentFile?.mkdirs()
+            outFile.writeText(translatedBlocks.joinToString(BLOCK_SEPARATOR), Charsets.UTF_8)
         }
         resolvedLang to translatedBlocks
+    }
+
+    /**
+     * Translates using Google's full modern cloud NMT model (free, zero API key needed).
+     * Dramatically better grammar, idioms, and character name handling than the 30 MB
+     * offline ML Kit model; cached locally on disk after first translation.
+     */
+    private fun translateOnlineGoogle(
+        blocks: List<String>,
+        resolvedLang: String,
+        onProgress: (done: Int, total: Int, status: String) -> Unit
+    ): List<String> {
+        val result = blocks.toMutableList()
+        val sl = if (resolvedLang == LANG_CHINESE) "zh-CN" else "ko"
+        val langLabel = displayName(resolvedLang).lowercase()
+
+        val targets = blocks.indices.filter { i ->
+            val t = blocks[i].trim()
+            t.isNotBlank() && !(t.startsWith("[[IMG:") && t.endsWith("]]")) && containsCjkOrHangul(t)
+        }
+        if (targets.isEmpty()) return result
+
+        // Batch up to ~10 paragraphs / ~1500 chars per request so Google keeps sentence context
+        val batches = mutableListOf<List<Int>>()
+        var current = mutableListOf<Int>()
+        var chars = 0
+        for (idx in targets) {
+            val len = blocks[idx].trim().length
+            if (current.isNotEmpty() && (current.size >= 10 || chars + len > 1500)) {
+                batches += current
+                current = mutableListOf()
+                chars = 0
+            }
+            current += idx
+            chars += len + 16
+        }
+        if (current.isNotEmpty()) batches += current
+
+        var done = 0
+        for ((bIdx, batchIndices) in batches.withIndex()) {
+            onProgress(done, targets.size, "translating $langLabel (batch ${bIdx + 1}/${batches.size})...")
+            val joined = batchIndices.joinToString("\n$ONLINE_SEP_MARKER\n") { idx ->
+                blocks[idx].trim().replace("\r\n", "\n").replace('\n', ' ')
+            }
+            val translatedJoined = callGoogleTranslate(sl, joined)
+            val splitRegex = Regex("""\s*\|\|\|\s*KIZ_99\s*\|\|\|\s*""", RegexOption.IGNORE_CASE)
+            val parts = translatedJoined.split(splitRegex).map { it.trim() }
+
+            if (parts.size == batchIndices.size) {
+                batchIndices.forEachIndexed { pos, blockIdx ->
+                    result[blockIdx] = postProcessEnglish(parts[pos])
+                }
+            } else {
+                // Fallback: translate each paragraph individually if separator count drifted
+                for (blockIdx in batchIndices) {
+                    val single = callGoogleTranslate(sl, blocks[blockIdx].trim().replace('\n', ' '))
+                    result[blockIdx] = postProcessEnglish(single)
+                }
+            }
+            done += batchIndices.size
+            onProgress(done, targets.size, "translating $langLabel $done/${targets.size}...")
+        }
+        return result
+    }
+
+    private fun callGoogleTranslate(sourceLang: String, text: String): String {
+        val body = FormBody.Builder()
+            .add("q", text)
+            .build()
+        val req = Request.Builder()
+            .url("https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sourceLang&tl=en&dt=t")
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36")
+            .post(body)
+            .build()
+
+        httpClient.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) {
+                throw IOException("Online translate returned HTTP ${res.code}. Try again or switch to Offline / AI Literary.")
+            }
+            val raw = res.body?.string().orEmpty()
+            val root = JSONArray(raw)
+            val sentences = root.optJSONArray(0) ?: throw IOException("Empty translation response.")
+            val out = StringBuilder()
+            for (i in 0 until sentences.length()) {
+                val seg = sentences.optJSONArray(i) ?: continue
+                val piece = seg.optString(0, "")
+                if (piece.isNotEmpty()) out.append(piece)
+            }
+            return out.toString()
+        }
     }
 
     private suspend fun translateOfflineMlKit(

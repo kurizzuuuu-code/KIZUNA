@@ -145,7 +145,18 @@ class KizunaRepository(private val context: Context) {
             .map { ExtensionManager.canonicalRepoUrl(it) }
             .filter { it.isNotBlank() }
             .distinct()
-        return if (migratedRepos == settings.repositoryUrls) settings else settings.copy(repositoryUrls = migratedRepos)
+        var next = if (migratedRepos == settings.repositoryUrls) settings else settings.copy(repositoryUrls = migratedRepos)
+        if (!next.novelTranslateEngineMigrated) {
+            next = next.copy(
+                novelTranslateMode = if (next.novelTranslateMode == NovelTranslator.MODE_OFFLINE) {
+                    NovelTranslator.MODE_ONLINE
+                } else {
+                    next.novelTranslateMode
+                },
+                novelTranslateEngineMigrated = true
+            )
+        }
+        return next
     }
 
     /**

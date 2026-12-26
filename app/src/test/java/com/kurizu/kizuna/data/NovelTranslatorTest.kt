@@ -20,6 +20,9 @@ class NovelTranslatorTest {
 
         val bracketLine = NovelTranslator.postProcessEnglish("<I have my own Omega. >")
         assertEquals("<I have my own Omega.>", bracketLine)
+
+        val narrationLine = NovelTranslator.postProcessEnglish("He said, \"This is your fault!\" Then he stepped back.")
+        assertEquals("He said, \"This is your fault!\" Then he stepped back.", narrationLine)
     }
 
     @Test

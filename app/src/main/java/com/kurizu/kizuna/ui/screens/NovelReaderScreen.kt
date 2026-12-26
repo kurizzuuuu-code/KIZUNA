@@ -274,7 +274,7 @@ fun NovelReaderScreen(
                 translatedByChapter = translatedByChapter + (loaded.chapter.id to pair)
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
-                translateError = err.message ?: "Offline translation failed."
+                translateError = err.message ?: "Translation failed."
             }
         }
         translateStatus = null
@@ -1669,6 +1669,10 @@ fun NovelReaderScreen(
                 vm.updateSettings { it.copy(novelTranslateMode = mode) }
                 if (settings.novelTranslateEnabled) translateRetryTick++
             },
+            onSaveGeminiKey = { key ->
+                vm.updateSettings { it.copy(geminiApiKey = key.trim()) }
+                if (settings.novelTranslateEnabled) translateRetryTick++
+            },
             onClearCache = {
                 NovelTranslator.clearCacheForManga(context, manga.id)
                 translatedByChapter = emptyMap()
@@ -2085,6 +2089,7 @@ private fun NovelTranslateDialog(
     onToggleEnabled: (Boolean) -> Unit,
     onSelectSource: (String) -> Unit,
     onSelectMode: (String) -> Unit,
+    onSaveGeminiKey: (String) -> Unit,
     onClearCache: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -2093,9 +2098,19 @@ private fun NovelTranslateDialog(
     var downloaded by remember { mutableStateOf<Set<String>>(emptySet()) }
     var busyLang by remember { mutableStateOf<String?>(null) }
     var packError by remember { mutableStateOf<String?>(null) }
+    var keyDraft by remember { mutableStateOf("") }
+    var showOfflinePacks by remember(translateMode) {
+        mutableStateOf(translateMode == NovelTranslator.MODE_OFFLINE)
+    }
 
     LaunchedEffect(Unit) {
         downloaded = NovelTranslator.downloadedModels()
+    }
+
+    val normalizedMode = when (translateMode) {
+        NovelTranslator.MODE_AI -> NovelTranslator.MODE_AI
+        NovelTranslator.MODE_OFFLINE -> NovelTranslator.MODE_OFFLINE
+        else -> NovelTranslator.MODE_ONLINE
     }
 
     Dialog(
@@ -2112,8 +2127,9 @@ private fun NovelTranslateDialog(
                 title = "translate.novel",
                 badge = when {
                     !enabled -> "off"
-                    translateMode == NovelTranslator.MODE_AI && hasGeminiKey -> "ai literary"
-                    else -> "offline"
+                    normalizedMode == NovelTranslator.MODE_AI && hasGeminiKey -> "ai literary"
+                    normalizedMode == NovelTranslator.MODE_OFFLINE -> "offline"
+                    else -> "online"
                 },
                 modifier = Modifier
                     .widthIn(max = 420.dp)
@@ -2121,12 +2137,12 @@ private fun NovelTranslateDialog(
             ) {
                 Column(
                     Modifier
-                        .heightIn(max = 540.dp)
+                        .heightIn(max = 560.dp)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        "Translate Korean & Chinese novels to English. Use Offline ML Kit + Grammar Polish anytime, or AI Literary (Gemini) for natural novel-quality prose & idioms (cached locally).",
+                        "Translate Korean & Chinese novels to English. Online (Clean) is free with clean grammar & offline cache; AI Literary (Gemini) gives best novel prose.",
                         fontFamily = QuicksandFamily,
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
@@ -2196,22 +2212,76 @@ private fun NovelTranslateDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         KizunaChip(
-                            text = "offline + polish",
-                            selected = translateMode != NovelTranslator.MODE_AI
-                        ) { onSelectMode(NovelTranslator.MODE_OFFLINE) }
+                            text = "online (clean)",
+                            selected = normalizedMode == NovelTranslator.MODE_ONLINE
+                        ) { onSelectMode(NovelTranslator.MODE_ONLINE) }
                         KizunaChip(
-                            text = "ai literary (gemini)",
-                            selected = translateMode == NovelTranslator.MODE_AI
+                            text = "ai literary",
+                            selected = normalizedMode == NovelTranslator.MODE_AI
                         ) { onSelectMode(NovelTranslator.MODE_AI) }
+                        KizunaChip(
+                            text = "offline (ml kit)",
+                            selected = normalizedMode == NovelTranslator.MODE_OFFLINE
+                        ) { onSelectMode(NovelTranslator.MODE_OFFLINE) }
                     }
-                    if (translateMode == NovelTranslator.MODE_AI && !hasGeminiKey) {
-                        Text(
-                            "No Gemini API key saved yet — add your free key in Novel Writer → AI, or switch to Offline + Polish.",
-                            fontFamily = QuicksandFamily,
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp,
-                            color = PinkHot
-                        )
+
+                    when (normalizedMode) {
+                        NovelTranslator.MODE_ONLINE -> {
+                            Text(
+                                "Free full Google Cloud NMT (no API key). Much cleaner grammar & cached on disk for offline re-reading.",
+                                fontFamily = QuicksandFamily,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                color = palette.cardTextSoft
+                            )
+                        }
+                        NovelTranslator.MODE_AI -> {
+                            if (!hasGeminiKey) {
+                                Text(
+                                    "Paste your free Google Gemini API key below for natural literary prose (or use Online Clean for free without a key):",
+                                    fontFamily = QuicksandFamily,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    color = PinkHot
+                                )
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    PixelTextField(
+                                        value = keyDraft,
+                                        onValueChange = { keyDraft = it },
+                                        placeholder = "AIza...",
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    PixelButton(
+                                        text = "save",
+                                        enabled = keyDraft.trim().length >= 10
+                                    ) {
+                                        onSaveGeminiKey(keyDraft.trim())
+                                        keyDraft = ""
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    "Using your saved Gemini API key for natural novel-quality prose, idioms & pronouns (cached locally).",
+                                    fontFamily = QuicksandFamily,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    color = LocalAccent.current
+                                )
+                            }
+                        }
+                        else -> {
+                            Text(
+                                "100% airplane-mode offline using ~30 MB ML Kit packs. Grammar is simpler than Online or AI Literary.",
+                                fontFamily = QuicksandFamily,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                color = palette.cardTextSoft
+                            )
+                        }
                     }
 
                     Text(
@@ -2238,85 +2308,102 @@ private fun NovelTranslateDialog(
                         }
                     }
 
-                    Text(
-                        "offline language packs (~30 MB each)",
-                        fontFamily = SilkscreenFamily,
-                        fontSize = 8.sp,
-                        color = palette.cardTextSoft
-                    )
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { showOfflinePacks = !showOfflinePacks }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "offline fallback packs (${downloaded.size}/2 ready)",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 8.sp,
+                            color = palette.cardTextSoft
+                        )
+                        Text(
+                            if (showOfflinePacks) "hide" else "manage",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 7.sp,
+                            color = LocalAccent.current
+                        )
+                    }
 
-                    listOf(
-                        Triple(NovelTranslator.LANG_KOREAN, "Korean → English", "한국어 · Hangul webnovels"),
-                        Triple(NovelTranslator.LANG_CHINESE, "Chinese → English", "中文 · Xianxia / Wuxia / CN raws")
-                    ).forEach { (code, title, sub) ->
-                        val isReady = code in downloaded
-                        val isBusy = busyLang == code
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(palette.chipBg)
-                                .border(1.5.dp, palette.border, RoundedCornerShape(10.dp))
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    title,
-                                    fontFamily = QuicksandFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                    color = palette.cardText
-                                )
-                                Text(
-                                    if (isBusy) "downloading offline pack..."
-                                    else if (isReady) "$sub · ready offline"
-                                    else "$sub · not downloaded",
-                                    fontFamily = QuicksandFamily,
-                                    fontSize = 11.sp,
-                                    color = if (isReady) LocalAccent.current else palette.cardTextSoft
-                                )
-                            }
-                            if (isBusy) {
-                                Text(
-                                    "...",
-                                    fontFamily = SilkscreenFamily,
-                                    fontSize = 9.sp,
-                                    color = LocalAccent.current
-                                )
-                            } else if (isReady) {
-                                IconButtonPixel(
-                                    icon = Icons.Default.Delete,
-                                    contentDescription = "Delete $title pack",
-                                    accent = Mist,
-                                    size = 30.dp
-                                ) {
-                                    if (busyLang != null) return@IconButtonPixel
-                                    busyLang = code
-                                    packError = null
-                                    scope.launch {
-                                        runCatching { NovelTranslator.deleteModel(code) }
-                                            .onFailure { packError = it.message ?: "Failed to delete pack." }
-                                        downloaded = NovelTranslator.downloadedModels()
-                                        busyLang = null
-                                    }
+                    if (showOfflinePacks) {
+                        listOf(
+                            Triple(NovelTranslator.LANG_KOREAN, "Korean → English", "한국어 · Hangul webnovels"),
+                            Triple(NovelTranslator.LANG_CHINESE, "Chinese → English", "中文 · Xianxia / Wuxia / CN raws")
+                        ).forEach { (code, title, sub) ->
+                            val isReady = code in downloaded
+                            val isBusy = busyLang == code
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.chipBg)
+                                    .border(1.5.dp, palette.border, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        title,
+                                        fontFamily = QuicksandFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                        color = palette.cardText
+                                    )
+                                    Text(
+                                        if (isBusy) "downloading offline pack..."
+                                        else if (isReady) "$sub · ready offline"
+                                        else "$sub · not downloaded",
+                                        fontFamily = QuicksandFamily,
+                                        fontSize = 11.sp,
+                                        color = if (isReady) LocalAccent.current else palette.cardTextSoft
+                                    )
                                 }
-                            } else {
-                                IconButtonPixel(
-                                    icon = Icons.Default.Download,
-                                    contentDescription = "Download $title pack",
-                                    accent = if (busyLang == null) LocalAccent.current else Mist,
-                                    size = 32.dp
-                                ) {
-                                    if (busyLang != null) return@IconButtonPixel
-                                    busyLang = code
-                                    packError = null
-                                    scope.launch {
-                                        runCatching { NovelTranslator.downloadModel(code) }
-                                            .onFailure { packError = it.message ?: "Download failed. Check internet connection." }
-                                        downloaded = NovelTranslator.downloadedModels()
-                                        busyLang = null
+                                if (isBusy) {
+                                    Text(
+                                        "...",
+                                        fontFamily = SilkscreenFamily,
+                                        fontSize = 9.sp,
+                                        color = LocalAccent.current
+                                    )
+                                } else if (isReady) {
+                                    IconButtonPixel(
+                                        icon = Icons.Default.Delete,
+                                        contentDescription = "Delete $title pack",
+                                        accent = Mist,
+                                        size = 30.dp
+                                    ) {
+                                        if (busyLang != null) return@IconButtonPixel
+                                        busyLang = code
+                                        packError = null
+                                        scope.launch {
+                                            runCatching { NovelTranslator.deleteModel(code) }
+                                                .onFailure { packError = it.message ?: "Failed to delete pack." }
+                                            downloaded = NovelTranslator.downloadedModels()
+                                            busyLang = null
+                                        }
+                                    }
+                                } else {
+                                    IconButtonPixel(
+                                        icon = Icons.Default.Download,
+                                        contentDescription = "Download $title pack",
+                                        accent = if (busyLang == null) LocalAccent.current else Mist,
+                                        size = 32.dp
+                                    ) {
+                                        if (busyLang != null) return@IconButtonPixel
+                                        busyLang = code
+                                        packError = null
+                                        scope.launch {
+                                            runCatching { NovelTranslator.downloadModel(code) }
+                                                .onFailure { packError = it.message ?: "Download failed. Check internet connection." }
+                                            downloaded = NovelTranslator.downloadedModels()
+                                            busyLang = null
+                                        }
                                     }
                                 }
                             }

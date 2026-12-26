@@ -165,7 +165,8 @@ data class Settings(
     val novelPageTurnSpeed: Float = 1.0f,            // 0.5x (slow) .. 2.0x (fast)
     val novelTranslateEnabled: Boolean = false,      // novel text translation (KR/CN -> EN)
     val novelTranslateSource: String = "auto",       // "auto" | "ko" | "zh"
-    val novelTranslateMode: String = "offline",      // "offline" (ML Kit + polish) | "ai" (Gemini literary)
+    val novelTranslateMode: String = "online",       // "online" (free cloud NMT) | "ai" (Gemini literary) | "offline" (ML Kit)
+    val novelTranslateEngineMigrated: Boolean = false,
 
     // --------------------------------------------------------- ai co-writer
     val geminiApiKey: String = "",
