@@ -505,6 +505,21 @@ class KizunaRepository(private val context: Context) {
         current.copy(library = current.library.map { if (it.id == manga.id) manga else it })
     }
 
+    /**
+     * Applies a batch of updated manga/novels in a single state transition & single disk write.
+     */
+    suspend fun replaceMangas(updates: Map<String, Manga>, markUpdated: Boolean = false) {
+        if (updates.isEmpty() && !markUpdated) return
+        update { current ->
+            val nextLib = if (updates.isEmpty()) current.library
+            else current.library.map { updates[it.id] ?: it }
+            current.copy(
+                library = nextLib,
+                lastLibraryUpdateAt = if (markUpdated) System.currentTimeMillis() else current.lastLibraryUpdateAt
+            )
+        }
+    }
+
     suspend fun deleteManga(mangaId: String) {
         deleteMangas(setOf(mangaId))
     }

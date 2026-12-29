@@ -17,11 +17,12 @@ import androidx.core.content.ContextCompat
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.kurizu.kizuna.ui.theme.KizunaTheme
@@ -30,6 +31,7 @@ class MainActivity : ComponentActivity() {
 
     private var pendingImport by mutableStateOf<Uri?>(null)
     private var pendingOpenUpdate by mutableStateOf(false)
+    private var openUpdatesTick by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -39,6 +41,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         pendingImport = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data
         pendingOpenUpdate = intent?.getBooleanExtra(com.kurizu.kizuna.data.AppUpdater.EXTRA_OPEN_UPDATE, false) == true
+        if (intent?.getBooleanExtra(com.kurizu.kizuna.data.LibraryUpdateWorker.EXTRA_OPEN_UPDATES, false) == true) {
+            openUpdatesTick++
+        }
         setContent {
             val vm: KizunaViewModel = viewModel()
             val state by vm.state.collectAsStateWithLifecycle()
@@ -60,7 +65,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(pendingImport) {
                 pendingImport?.let { uri ->
                     pendingImport = null
-                    vm.importCbz(uri)
+                    vm.importFileUri(uri)
                 }
             }
             LaunchedEffect(pendingOpenUpdate) {
@@ -85,7 +90,7 @@ class MainActivity : ComponentActivity() {
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
                         Lifecycle.Event.ON_RESUME -> {
-                            vm.reloadExtensions()
+                            vm.onAppResumed()
                             com.kurizu.kizuna.data.AmbientAudioPlayer.setForeground(this@MainActivity, true)
                         }
                         Lifecycle.Event.ON_STOP -> {
@@ -107,7 +112,7 @@ class MainActivity : ComponentActivity() {
                 customThemeColor = state.settings.customThemeColor,
                 customThemeDark = state.settings.customThemeDark
             ) {
-                KizunaRoot(vm)
+                KizunaRoot(vm, openUpdatesTick = openUpdatesTick)
             }
         }
     }
@@ -118,6 +123,9 @@ class MainActivity : ComponentActivity() {
         if (intent.action == Intent.ACTION_VIEW) pendingImport = intent.data
         if (intent.getBooleanExtra(com.kurizu.kizuna.data.AppUpdater.EXTRA_OPEN_UPDATE, false)) {
             pendingOpenUpdate = true
+        }
+        if (intent.getBooleanExtra(com.kurizu.kizuna.data.LibraryUpdateWorker.EXTRA_OPEN_UPDATES, false)) {
+            openUpdatesTick++
         }
     }
 }

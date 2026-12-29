@@ -173,7 +173,7 @@ fun DetailScreen(
     var confirmDelete by remember { mutableStateOf(false) }
     var showCategories by remember { mutableStateOf(false) }
     var showMigrate by remember { mutableStateOf(false) }
-    var synopsisExpanded by remember(manga.id) { mutableStateOf(true) }
+    var synopsisExpanded by remember(manga.id) { mutableStateOf(false) }
     var detailTab by remember(manga.id) { mutableStateOf("chapters") } // "chapters" or "gallery"
     var illustrations by remember(manga.id) { mutableStateOf<List<NovelIllustration>>(emptyList()) }
     var lightboxIdx by remember { mutableStateOf<Int?>(null) }
@@ -182,7 +182,7 @@ fun DetailScreen(
 
     // Similar-genre recommendations (on shelf + live online discover)
     val primaryGenres = remember(manga.id, manga.tags, manga.description) {
-        RecommendationEngine.extractGenres(manga)
+        RecommendationEngine.prioritizedGenres(manga)
     }
     val shelfRecs = remember(manga.id, manga.tags, manga.author, state.library) {
         RecommendationEngine.recommendFromShelf(manga, state.library, limit = 12)
@@ -561,7 +561,7 @@ fun DetailScreen(
                             modifier = Modifier.weight(1f)
                         )
                         Icon(
-                            imageVector = if (synopsisExpanded) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
+                            imageVector = if (synopsisExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
                             contentDescription = if (synopsisExpanded) "Hide synopsis" else "Show synopsis",
                             tint = palette.cardTextSoft,
                             modifier = Modifier.size(20.dp)
@@ -1694,11 +1694,26 @@ private fun SimilarRecommendationsCard(
                         contentPadding = PaddingValues(end = 2.dp)
                     ) {
                         items(onlineRecs, key = { "${it.sourceId}:${it.item.id}" }) { rec ->
+                            val matchBadge = when {
+                                rec.sameAuthor && rec.matchedGenres.isEmpty() -> "author"
+                                rec.matchedGenres.size >= 2 -> "${rec.matchedGenres.size} genres"
+                                rec.matchedGenres.size == 1 -> rec.matchedGenres.first().take(11).lowercase()
+                                else -> "similar"
+                            }
+                            val subText = buildString {
+                                append(rec.sourceName)
+                                if (rec.matchedGenres.isNotEmpty()) {
+                                    append(" · ")
+                                    append(rec.matchedGenres.take(2).joinToString(", "))
+                                } else if (rec.sameAuthor) {
+                                    append(" · same author")
+                                }
+                            }
                             RecommendationPosterCard(
                                 cover = rec.item.coverUrl,
                                 title = rec.item.title,
-                                subtitle = rec.sourceName,
-                                badge = rec.matchedGenre.take(11).lowercase(),
+                                subtitle = subText,
+                                badge = matchBadge,
                                 isNovel = rec.sourceId.startsWith("novel:"),
                                 onClick = { onSelectOnlineRec(rec) }
                             )

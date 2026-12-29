@@ -80,13 +80,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val mainRoutes = setOf("library", "updates", "downloads", "history", "browse", "more")
+private val mainRoutes = setOf("library", "updates", "history", "browse", "more")
 
 @Composable
-fun KizunaRoot(vm: KizunaViewModel) {
+fun KizunaRoot(vm: KizunaViewModel, openUpdatesTick: Int = 0) {
     val state by vm.state.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
+    val updateScan by vm.updateScanState.collectAsStateWithLifecycle()
+    val unseenUpdates by vm.unseenUpdatesCount.collectAsStateWithLifecycle()
     val storage by vm.storage.collectAsStateWithLifecycle()
     val appUpdate by vm.appUpdate.collectAsStateWithLifecycle()
     val appUpdateProgress by vm.appUpdateProgress.collectAsStateWithLifecycle()
@@ -159,6 +161,15 @@ fun KizunaRoot(vm: KizunaViewModel) {
             launchSingleTop = true
             restoreState = true
         }
+    }
+
+    LaunchedEffect(openUpdatesTick) {
+        if (openUpdatesTick > 0) {
+            goTab("updates")
+        }
+    }
+    LaunchedEffect(route) {
+        vm.setViewingUpdates(route == "updates")
     }
 
     fun openManga(id: String) = nav.navigate("detail/$id")
@@ -249,6 +260,7 @@ fun KizunaRoot(vm: KizunaViewModel) {
                             DownloadsScreen(
                                 state = state,
                                 vm = vm,
+                                onBack = { nav.popBackStack() },
                                 onOpenManga = ::openManga,
                                 onOpenReader = ::openReader,
                                 onBrowse = { goTab("browse") }
@@ -287,6 +299,7 @@ fun KizunaRoot(vm: KizunaViewModel) {
                                     vm.setBrowseTab("extensions")
                                     goTab("browse")
                                 },
+                                onOpenDownloads = { nav.navigate("downloads") },
                                 onOpenReader = ::openReader,
                                 vm = vm
                             )
@@ -380,6 +393,8 @@ fun KizunaRoot(vm: KizunaViewModel) {
                 if (showTaskbar) {
                     KizunaTaskbar(
                         currentRoute = route ?: "library",
+                        updatesBadgeCount = unseenUpdates,
+                        updatesScanning = updateScan.scanning,
                         onNavigate = { tab ->
                             if (tab == (route ?: "library")) {
                                 // re-tapping the current tab is a no-op

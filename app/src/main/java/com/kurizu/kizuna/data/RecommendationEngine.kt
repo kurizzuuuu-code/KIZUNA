@@ -11,12 +11,24 @@ data class RemoteRecommendation(
     val item: RemoteManga,
     val sourceId: String,
     val sourceName: String,
-    val matchedGenre: String
+    val matchedGenres: List<String>,
+    val sameAuthor: Boolean = false,
+    val score: Double = 0.0
+) {
+    val matchedGenre: String get() = matchedGenres.firstOrNull().orEmpty()
+}
+
+data class RemoteCandidate(
+    val item: RemoteManga,
+    val sourceId: String,
+    val sourceName: String,
+    val queryMatchedGenres: Set<String> = emptySet(),
+    val fromAuthorQuery: Boolean = false
 )
 
 /**
- * Recommends similar manga, manhwa, and light novels by shared genres/tags,
- * inferred description keywords (for tagless EPUBs/imports), same author, and medium.
+ * Recommends similar manga, manhwa, and light novels using multi-genre weighted overlap,
+ * multi-genre synergy bonuses, synopsis/theme keyword similarity, same author, and medium.
  */
 object RecommendationEngine {
 
@@ -26,6 +38,14 @@ object RecommendationEngine {
         "fan colored", "adaptation", "oneshot", "one-shot", "raw", "manga",
         "manhwa", "manhua", "novel", "light novel", "web novel", "webnovel",
         "anthology", "doujinshi", "self-published", "award winning", "user created"
+    )
+
+    /**
+     * Ultra-broad genres that almost every title has; still counted, but weighted slightly
+     * lower than distinctive genres so recommendations don't collapse to generic "Action" hits.
+     */
+    private val broadGenres = setOf(
+        "action", "adventure", "comedy", "drama", "fantasy", "shounen", "seinen", "shoujo", "josei"
     )
 
     private val tagAliases = mapOf(
@@ -62,25 +82,42 @@ object RecommendationEngine {
     )
 
     /**
-     * Fallback genre keyword rules for tagless local EPUBs, PDFs, or Studio novels.
+     * Fallback genre keyword rules for tagless local EPUBs, PDFs, Studio novels, or sparse sources.
      */
     private val inferredGenreRules: List<Pair<String, List<String>>> = listOf(
         "Isekai" to listOf("isekai", "another world", "reincarnat", "transmigrat", "summoned to", "transported to"),
-        "Fantasy" to listOf("magic", "mana", "dragon", "elf", "sorcerer", "wizard", "kingdom", "mage", "demon lord", "guild", "dungeon"),
         "Xianxia" to listOf("cultivat", "immortal", "qi ", "spiritual energy", "sect", "dao ", "nascent soul", "dantian", "tribulation"),
         "Wuxia" to listOf("martial arts", "jianghu", "murim", "swordsmanship", "sect master", "inner energy"),
-        "Action" to listOf("hunter", "dungeon", "tower", "battle", "fight", "assassin", "sword", "combat", "monster", "boss"),
-        "Romance" to listOf("romance", "fall in love", "fell in love", "fiance", "fiancé", "marriage", "bride", "crush", "kiss", "lover", "heartbreak"),
         "Omegaverse" to listOf("omegaverse", "pheromone", "alpha", "omega", "heat cycle", "rut "),
         "Mystery" to listOf("mystery", "detective", "murder", "clue", "investigat", "suspect", "secret", "apothecary", "poison"),
         "Horror" to listOf("horror", "ghost", "haunted", "zombie", "nightmare", "curse", "undead", "apocalypse"),
         "Sci-Fi" to listOf("spaceship", "galaxy", "cyberpunk", "android", "mecha", "planet", "futuristic", "starship", "ai "),
-        "Comedy" to listOf("comedy", "hilarious", "funny", "parody", "absurd", "misunderstanding"),
         "Slice of Life" to listOf("slice of life", "slow life", "cafe", "bakery", "farming", "cozy", "everyday life", "shopkeeper"),
         "Historical" to listOf("empire", "emperor", "duke", "duchess", "noble", "palace", "imperial", "dynasty", "court"),
         "School" to listOf("academy", "high school", "classroom", "student council", "campus", "transfer student"),
         "Psychological" to listOf("psychological", "manipulat", "mind game", "obsession", "trauma", "madness"),
+        "Romance" to listOf("romance", "fall in love", "fell in love", "fiance", "fiancé", "marriage", "bride", "crush", "kiss", "lover", "heartbreak"),
+        "Fantasy" to listOf("magic", "mana", "dragon", "elf", "sorcerer", "wizard", "kingdom", "mage", "demon lord", "guild", "dungeon"),
+        "Action" to listOf("hunter", "dungeon", "tower", "battle", "fight", "assassin", "sword", "combat", "monster", "boss"),
+        "Comedy" to listOf("comedy", "hilarious", "funny", "parody", "absurd", "misunderstanding"),
         "Drama" to listOf("betrayal", "revenge", "tragedy", "vengeance", "heir", "throne")
+    )
+
+    /**
+     * Distinctive story/theme terms extracted from synopses so titles with matching tropes/settings
+     * rank higher even when tags are broad or sparse.
+     */
+    private val themeKeywords = setOf(
+        "academy", "alchemy", "apocalypse", "apothecary", "assassin", "beast", "betrayal",
+        "boss", "clan", "contract", "court", "cultivation", "curse", "cyberpunk", "demon",
+        "detective", "dragon", "duchess", "duke", "dungeon", "dynasty", "elf", "emperor",
+        "empire", "fiance", "gate", "ghost", "guild", "harem", "healer", "hunter", "immortal",
+        "imperial", "isekai", "knight", "level", "magic", "mana", "marriage", "martial",
+        "mecha", "merchant", "monster", "murder", "murim", "necromancer", "noble", "omega",
+        "palace", "pheromone", "poison", "prince", "princess", "regression", "reincarnation",
+        "revenge", "royal", "saintess", "sect", "slime", "sorcerer", "spaceship", "summon",
+        "survival", "sword", "system", "tamer", "throne", "tower", "vampire", "villainess",
+        "witch", "wizard", "zombie"
     )
 
     private val titleStopWords = setOf(
@@ -111,13 +148,19 @@ object RecommendationEngine {
         }
     }
 
+    fun genreWeight(normalizedTag: String): Double =
+        if (normalizedTag in broadGenres) 1.0 else 1.4
+
     /**
      * Returns ordered, deduplicated canonical genre labels for a title.
      * Falls back to keyword inference from title + description when explicit tags are sparse.
      */
-    fun extractGenres(manga: Manga): List<String> {
+    fun extractGenres(manga: Manga): List<String> =
+        extractGenres(manga.tags, manga.title, manga.description)
+
+    fun extractGenres(tags: List<String>, title: String, description: String): List<String> {
         val seen = LinkedHashMap<String, String>() // normalized -> display label
-        manga.tags.forEach { raw ->
+        tags.forEach { raw ->
             val trimmed = raw.trim()
             if (trimmed.isBlank()) return@forEach
             val norm = normalizeTag(trimmed)
@@ -125,7 +168,7 @@ object RecommendationEngine {
             if (norm !in seen) seen[norm] = prettyTag(norm)
         }
         if (seen.size < 2) {
-            val haystack = "${manga.title} ${manga.description}".lowercase()
+            val haystack = "$title $description".lowercase()
             if (haystack.isNotBlank()) {
                 for ((genre, needles) in inferredGenreRules) {
                     val norm = normalizeTag(genre)
@@ -137,6 +180,18 @@ object RecommendationEngine {
             }
         }
         return seen.values.toList()
+    }
+
+    /**
+     * Orders a title's genres with distinctive/specific genres first and broad umbrella genres
+     * ("Action", "Adventure", "Comedy", etc.) after, so multi-genre queries capture the title's
+     * real identity instead of just returning generic top-Action hits.
+     */
+    fun prioritizedGenres(manga: Manga): List<String> {
+        val all = extractGenres(manga)
+        val specific = all.filter { normalizeTag(it) !in broadGenres }
+        val broad = all.filter { normalizeTag(it) in broadGenres }
+        return specific + broad
     }
 
     fun normalizeTitleKey(title: String): String =
@@ -153,8 +208,43 @@ object RecommendationEngine {
             .filter { it.length >= 4 && it !in titleStopWords }
             .toSet()
 
+    private fun extractThemeTerms(title: String, description: String): Set<String> {
+        val text = "$title $description".lowercase()
+        if (text.isBlank()) return emptySet()
+        val tokens = text.split(Regex("[^a-z]+")).filter { it.length >= 4 }.toSet()
+        return tokens.intersect(themeKeywords)
+    }
+
+    private fun computeMultiGenreScore(
+        targetGenreKeys: Set<String>,
+        candGenreKeys: Set<String>,
+        sharedKeys: Set<String>,
+        sameAuthor: Boolean,
+        sameMedium: Boolean,
+        titleOverlap: Int,
+        themeOverlap: Int
+    ): Double {
+        val weightedGenres = sharedKeys.sumOf { 4.0 * genreWeight(it) }
+        val synergyBonus = when {
+            sharedKeys.size >= 4 -> 11.0 + (sharedKeys.size - 4) * 2.0
+            sharedKeys.size == 3 -> 8.5
+            sharedKeys.size == 2 -> 4.5
+            else -> 0.0
+        }
+        val unionCount = (targetGenreKeys.size + candGenreKeys.size - sharedKeys.size).coerceAtLeast(1)
+        val jaccard = sharedKeys.size.toDouble() / unionCount.toDouble()
+
+        var score = weightedGenres + synergyBonus + jaccard * 7.0
+        if (sameAuthor) score += 7.0
+        if (sameMedium) score += 2.5
+        score += (titleOverlap.coerceAtMost(3)) * 1.6
+        score += (themeOverlap.coerceAtMost(5)) * 1.4
+        return score
+    }
+
     /**
-     * Ranks other titles on the user's shelf by genre overlap, author match, and medium match.
+     * Ranks other titles on the user's shelf by multi-genre weighted overlap, synergy bonus,
+     * synopsis/theme similarity, author match, and medium match.
      */
     fun recommendFromShelf(
         target: Manga,
@@ -166,6 +256,7 @@ object RecommendationEngine {
         val targetIsNovel = isNovel(target)
         val targetTitleKey = normalizeTitleKey(target.title)
         val targetTitleWords = significantTitleWords(target.title)
+        val targetThemes = extractThemeTerms(target.title, target.description)
 
         val results = mutableListOf<ShelfRecommendation>()
         for (cand in library) {
@@ -179,7 +270,9 @@ object RecommendationEngine {
 
             val candGenres = extractGenres(cand).associateBy { normalizeTag(it) }
             val sharedKeys = targetGenres.keys.intersect(candGenres.keys)
-            val sharedLabels = sharedKeys.map { targetGenres[it] ?: prettyTag(it) }
+            val sharedLabels = sharedKeys
+                .sortedByDescending { genreWeight(it) }
+                .map { targetGenres[it] ?: prettyTag(it) }
 
             val candAuthor = normalizeAuthor(cand.author)
             val sameAuthor = targetAuthor.isNotBlank() && candAuthor == targetAuthor
@@ -187,17 +280,22 @@ object RecommendationEngine {
             val titleOverlap = if (targetTitleWords.isNotEmpty()) {
                 targetTitleWords.intersect(significantTitleWords(cand.title)).size
             } else 0
+            val themeOverlap = if (targetThemes.isNotEmpty()) {
+                targetThemes.intersect(extractThemeTerms(cand.title, cand.description)).size
+            } else 0
 
-            // Require at least one genuine genre, author, or franchise match
-            if (sharedLabels.isEmpty() && !sameAuthor && titleOverlap < 2) continue
+            // Require at least one genuine genre, author, theme, or franchise match
+            if (sharedLabels.isEmpty() && !sameAuthor && titleOverlap < 2 && themeOverlap < 2) continue
 
-            val unionCount = (targetGenres.keys.size + candGenres.keys.size - sharedKeys.size).coerceAtLeast(1)
-            val jaccard = sharedKeys.size.toDouble() / unionCount.toDouble()
-
-            var score = sharedKeys.size * 4.5 + jaccard * 6.0
-            if (sameAuthor) score += 6.0
-            if (sameMedium) score += 2.5
-            score += (titleOverlap.coerceAtMost(3)) * 1.5
+            val score = computeMultiGenreScore(
+                targetGenreKeys = targetGenres.keys,
+                candGenreKeys = candGenres.keys,
+                sharedKeys = sharedKeys,
+                sameAuthor = sameAuthor,
+                sameMedium = sameMedium,
+                titleOverlap = titleOverlap,
+                themeOverlap = themeOverlap
+            )
 
             results += ShelfRecommendation(
                 manga = cand,
@@ -207,11 +305,121 @@ object RecommendationEngine {
             )
         }
 
-        return results
+        val sorted = results.sortedWith(
+            compareByDescending<ShelfRecommendation> { it.score }
+                .thenByDescending { it.sharedGenres.size }
+                .thenByDescending { it.manga.addedAt }
+        )
+
+        // When target has multiple genres and we have plenty of strong multi-genre matches,
+        // keep multi-genre / same-author matches ahead of weak 1-broad-genre matches.
+        return sorted.take(limit)
+    }
+
+    /**
+     * Merges and ranks online candidates gathered across multiple genre queries so titles
+     * matching MULTIPLE genres of the target (via tags, multi-genre query hits, themes, or author)
+     * rise to the top instead of generic single-genre results.
+     */
+    fun rankRemoteCandidates(
+        target: Manga,
+        candidates: List<RemoteCandidate>,
+        excludeRemoteIds: Set<String> = emptySet(),
+        excludeTitleKeys: Set<String> = emptySet(),
+        limit: Int = 12
+    ): List<RemoteRecommendation> {
+        if (candidates.isEmpty()) return emptyList()
+
+        val targetGenres = extractGenres(target).associateBy { normalizeTag(it) }
+        val targetAuthor = normalizeAuthor(target.author)
+        val targetTitleKey = normalizeTitleKey(target.title)
+        val targetTitleWords = significantTitleWords(target.title)
+        val targetThemes = extractThemeTerms(target.title, target.description)
+
+        // Merge duplicate candidates returned by multiple genre queries, accumulating all matched genres
+        data class Acc(
+            var item: RemoteManga,
+            val sourceId: String,
+            val sourceName: String,
+            val queryGenres: LinkedHashSet<String> = LinkedHashSet(),
+            var fromAuthor: Boolean = false
+        )
+
+        val merged = LinkedHashMap<String, Acc>()
+        for (c in candidates) {
+            if (c.item.title.isBlank()) continue
+            if (c.item.id in excludeRemoteIds) continue
+            val tKey = normalizeTitleKey(c.item.title)
+            if (tKey.isBlank() || tKey == targetTitleKey || tKey in excludeTitleKeys) continue
+
+            val acc = merged.getOrPut(tKey) {
+                Acc(c.item, c.sourceId, c.sourceName)
+            }
+            // Prefer the richer RemoteManga payload (with tags/description/cover)
+            if (acc.item.tags.size < c.item.tags.size ||
+                (acc.item.description.isBlank() && c.item.description.isNotBlank()) ||
+                (acc.item.coverUrl.isBlank() && c.item.coverUrl.isNotBlank())
+            ) {
+                acc.item = c.item
+            }
+            c.queryMatchedGenres.forEach { g ->
+                val norm = normalizeTag(g)
+                if (norm.isNotBlank() && norm !in noiseTags) acc.queryGenres += norm
+            }
+            if (c.fromAuthorQuery) acc.fromAuthor = true
+        }
+
+        val ranked = merged.values.map { acc ->
+            val itemGenres = extractGenres(acc.item.tags, acc.item.title, acc.item.description)
+                .map { normalizeTag(it) }
+                .toSet()
+            val combinedCandGenres = itemGenres + acc.queryGenres
+            val sharedKeys = if (targetGenres.isNotEmpty()) {
+                (targetGenres.keys.intersect(combinedCandGenres)) +
+                    acc.queryGenres.filter { it in targetGenres.keys }
+            } else {
+                acc.queryGenres
+            }
+            val displayMatched = sharedKeys
+                .sortedByDescending { genreWeight(it) }
+                .map { targetGenres[it] ?: prettyTag(it) }
+                .ifEmpty {
+                    acc.queryGenres.map { prettyTag(it) }
+                }
+
+            val candAuthor = normalizeAuthor(acc.item.author)
+            val sameAuthor = acc.fromAuthor || (targetAuthor.isNotBlank() && candAuthor == targetAuthor)
+            val titleOverlap = if (targetTitleWords.isNotEmpty()) {
+                targetTitleWords.intersect(significantTitleWords(acc.item.title)).size
+            } else 0
+            val themeOverlap = if (targetThemes.isNotEmpty()) {
+                targetThemes.intersect(extractThemeTerms(acc.item.title, acc.item.description)).size
+            } else 0
+
+            val score = computeMultiGenreScore(
+                targetGenreKeys = targetGenres.keys,
+                candGenreKeys = combinedCandGenres.ifEmpty { sharedKeys },
+                sharedKeys = sharedKeys,
+                sameAuthor = sameAuthor,
+                sameMedium = true,
+                titleOverlap = titleOverlap,
+                themeOverlap = themeOverlap
+            )
+
+            RemoteRecommendation(
+                item = acc.item,
+                sourceId = acc.sourceId,
+                sourceName = acc.sourceName,
+                matchedGenres = displayMatched,
+                sameAuthor = sameAuthor,
+                score = score
+            )
+        }
+
+        return ranked
             .sortedWith(
-                compareByDescending<ShelfRecommendation> { it.score }
-                    .thenByDescending { it.sharedGenres.size }
-                    .thenByDescending { it.manga.addedAt }
+                compareByDescending<RemoteRecommendation> { it.matchedGenres.size }
+                    .thenByDescending { it.score }
             )
             .take(limit)
     }

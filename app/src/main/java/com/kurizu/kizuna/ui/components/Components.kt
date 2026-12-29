@@ -940,17 +940,18 @@ data class KizunaTab(val route: String, val label: String, val icon: ImageVector
 val kizunaTabs = listOf(
     KizunaTab("library", "shelf", Icons.Default.Home),
     KizunaTab("updates", "updates", Icons.Default.Notifications),
-    KizunaTab("downloads", "dl", Icons.Default.Download),
     KizunaTab("history", "history", Icons.Default.History),
     KizunaTab("browse", "browse", Icons.Default.Explore),
-    KizunaTab("more", "more", Icons.Default.Settings)
+    KizunaTab("more", "settings", Icons.Default.Settings)
 )
 
 @Composable
 fun KizunaTaskbar(
     currentRoute: String,
     onNavigate: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    updatesBadgeCount: Int = 0,
+    updatesScanning: Boolean = false
 ) {
     val palette = LocalKizunaPalette.current
     val shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
@@ -966,6 +967,7 @@ fun KizunaTaskbar(
     ) {
         kizunaTabs.forEach { tab ->
             val selected = currentRoute == tab.route
+            val showUpdatesBadge = tab.route == "updates" && (updatesBadgeCount > 0 || updatesScanning)
             Column(
                 Modifier
                     .weight(1f)
@@ -980,12 +982,34 @@ fun KizunaTaskbar(
                     .padding(vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Icon(
-                    tab.icon,
-                    tab.label,
-                    tint = if (selected) Ink else Lilac,
-                    modifier = Modifier.size(20.dp)
-                )
+                Box(contentAlignment = Alignment.TopEnd) {
+                    Icon(
+                        tab.icon,
+                        tab.label,
+                        tint = if (selected) Ink else Lilac,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    if (showUpdatesBadge) {
+                        Box(
+                            Modifier
+                                .offset(x = 7.dp, y = (-4).dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (updatesBadgeCount > 0) PinkHot else Lime)
+                                .border(1.dp, Ink, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 3.dp, vertical = 1.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                if (updatesBadgeCount > 0) {
+                                    if (updatesBadgeCount > 99) "99+" else "$updatesBadgeCount"
+                                } else "•",
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 6.sp,
+                                color = if (updatesBadgeCount > 0) Paper else Ink
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(3.dp))
                 Text(
                     tab.label,

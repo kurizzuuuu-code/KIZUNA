@@ -117,21 +117,22 @@ class MangaDexApi {
     }
 
     /**
-     * Fetches popular manga matching one or more genre tag names (tries AND for top 2 tags first,
-     * then falls back to OR across up to 3 tags so results are both accurate and plentiful).
+     * Fetches popular manga matching multiple genre tag names:
+     * tries 3-tag AND first, then 2-tag AND, then multi-tag OR so candidates match the
+     * target's full multi-genre combination before local re-ranking.
      */
     suspend fun browseByTags(
         tags: List<String>,
         includeNsfw: Boolean = false,
-        limit: Int = 18
+        limit: Int = 28
     ): List<RemoteManga> = withContext(Dispatchers.IO) {
-        val uuids = tags.mapNotNull { resolveTagId(it) }.distinct().take(3)
+        val uuids = tags.mapNotNull { resolveTagId(it) }.distinct().take(4)
         if (uuids.isEmpty()) return@withContext emptyList()
 
-        fun query(tagList: List<String>, mode: String): List<RemoteManga> {
+        fun query(tagList: List<String>, mode: String, count: Int = limit): List<RemoteManga> {
             val url = base.newBuilder()
                 .addPathSegments("manga")
-                .addQueryParameter("limit", limit.toString())
+                .addQueryParameter("limit", count.toString())
                 .apply {
                     tagList.forEach { addQueryParameter("includedTags[]", it) }
                     addQueryParameter("includedTagsMode", mode)
@@ -153,14 +154,24 @@ class MangaDexApi {
             return parseMangaList(requestJson(url.toString()))
         }
 
-        if (uuids.size >= 2) {
-            val strict = runCatching { query(uuids.take(2), "AND") }.getOrDefault(emptyList())
-            if (strict.size >= 6) return@withContext strict
-            val broader = runCatching { query(uuids, "OR") }.getOrDefault(emptyList())
-            val seen = strict.map { it.id }.toMutableSet()
-            return@withContext (strict + broader.filter { seen.add(it.id) }).take(limit)
+        val combined = LinkedHashMap<String, RemoteManga>()
+        fun addAll(list: List<RemoteManga>) {
+            list.forEach { combined.putIfAbsent(it.id, it) }
         }
-        runCatching { query(uuids, "AND") }.getOrDefault(emptyList())
+
+        if (uuids.size >= 3) {
+            addAll(runCatching { query(uuids.take(3), "AND", limit) }.getOrDefault(emptyList()))
+        }
+        if (combined.size < 14 && uuids.size >= 2) {
+            addAll(runCatching { query(uuids.take(2), "AND", limit) }.getOrDefault(emptyList()))
+        }
+        if (combined.size < 14 && uuids.size >= 3) {
+            addAll(runCatching { query(listOf(uuids[0], uuids[2]), "AND", limit) }.getOrDefault(emptyList()))
+        }
+        if (combined.size < 12) {
+            addAll(runCatching { query(uuids, "OR", limit) }.getOrDefault(emptyList()))
+        }
+        combined.values.take(limit)
     }
 
     /**

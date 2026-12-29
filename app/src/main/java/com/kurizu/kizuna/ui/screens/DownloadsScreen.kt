@@ -66,6 +66,7 @@ import com.kurizu.kizuna.ui.theme.SilkscreenFamily
 fun DownloadsScreen(
     state: PersistedState,
     vm: KizunaViewModel,
+    onBack: (() -> Unit)? = null,
     onOpenManga: (String) -> Unit,
     onOpenReader: (String, String) -> Unit,
     onBrowse: () -> Unit
@@ -96,6 +97,7 @@ fun DownloadsScreen(
             ScreenHeader(
                 title = "downloads",
                 subtitle = "$totalOfflineChapters saved · ${vm.formatBytes(storage)}",
+                onBack = onBack,
                 actions = {
                     if (downloads != null) {
                         IconButtonPixel(

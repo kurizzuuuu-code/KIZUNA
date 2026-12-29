@@ -124,9 +124,12 @@ data class Settings(
     val showLibraryBadges: Boolean = true,
     val showContinueReading: Boolean = true,
     val showTitlesInGrid: Boolean = true,
-    val autoUpdateLibrary: Boolean = false,
-    val updateInterval: String = "12h",
-    val updateOnlyUnread: Boolean = true,
+    val autoUpdateLibrary: Boolean = true,
+    val updateInterval: String = "6h",              // "manual" | "3h" | "6h" | "12h" | "24h"
+    val updateOnlyUnread: Boolean = true,           // skip completed/dropped titles to save battery & data
+    val notifyChapterUpdates: Boolean = true,       // Android notifications for new manga & novel chapters
+    val liveUpdateScanner: Boolean = true,          // smart foreground live auto-scan on resume (15m cooldown)
+    val updateWifiOnly: Boolean = false,            // restrict automatic scans to Wi-Fi
     val skipEntry: Boolean = false,
     val askCategoryOnAdd: Boolean = true,
     val defaultCategoryId: String = "",             // "" = auto (Manga/Novels), "none" = All only, or category id
@@ -295,6 +298,9 @@ fun mergeRemoteChapters(
     incoming: List<Chapter>
 ): Pair<List<Chapter>, Int> {
     val cleanExisting = deduplicateChapters(existing)
+    // Deduplicate incoming first so sources returning multiple scanlations for the same
+    // chapter number (e.g. MangaDex, Comick) never inflate addedCount on every refresh.
+    val cleanIncoming = deduplicateChapters(incoming)
     val byRemote = LinkedHashMap<String, Chapter>()
     val byCanonical = LinkedHashMap<String, Chapter>()
     cleanExisting.forEach { ch ->
@@ -303,7 +309,7 @@ fun mergeRemoteChapters(
     }
     val consumedIds = HashSet<String>()
     var addedCount = 0
-    val merged = incoming.map { fresh ->
+    val merged = cleanIncoming.map { fresh ->
         val rKey = normalizeRemoteKey(fresh.remoteId)
         val cKey = canonicalChapterKey(fresh)
         val matched = (rKey?.let { byRemote[it] } ?: byCanonical[cKey])
@@ -314,10 +320,12 @@ fun mergeRemoteChapters(
                 title = fresh.title.ifBlank { matched.title },
                 number = fresh.number.ifBlank { matched.number },
                 remoteId = fresh.remoteId ?: matched.remoteId,
-                pageCountHint = if (fresh.pageCountHint > 0) fresh.pageCountHint else matched.pageCountHint
+                pageCountHint = if (fresh.pageCountHint > 0) fresh.pageCountHint else matched.pageCountHint,
+                scanlator = fresh.scanlator.ifBlank { matched.scanlator }
             )
         } else {
-            addedCount++
+            val alreadyExisted = (rKey != null && rKey in byRemote) || cKey in byCanonical
+            if (!alreadyExisted) addedCount++
             fresh
         }
     }

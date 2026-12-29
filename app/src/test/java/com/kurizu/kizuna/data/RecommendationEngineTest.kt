@@ -70,4 +70,42 @@ class RecommendationEngineTest {
         assertTrue(recs[0].sharedGenres.any { it.equals("Mystery", ignoreCase = true) })
         assertTrue(recs[0].sharedGenres.any { it.equals("Historical", ignoreCase = true) })
     }
+
+    @Test
+    fun ranksMultiGenreOnlineCandidatesAboveSingleGenreHits() {
+        val target = Manga(
+            id = "t1",
+            title = "Imperial Court Alchemist",
+            source = "ext:1",
+            tags = listOf("Action", "Fantasy", "Mystery", "Historical", "Romance")
+        )
+        val singleBroad = RemoteCandidate(
+            item = RemoteManga("r1", "Generic Punch Hero", "", "", "", listOf("Action"), "", ""),
+            sourceId = "ext:1",
+            sourceName = "TestExt",
+            queryMatchedGenres = setOf("Action")
+        )
+        val multiHitA = RemoteCandidate(
+            item = RemoteManga("r2", "Palace Poison Chronicle", "", "A royal palace mystery", "", emptyList(), "", ""),
+            sourceId = "ext:1",
+            sourceName = "TestExt",
+            queryMatchedGenres = setOf("Mystery")
+        )
+        val multiHitB = RemoteCandidate(
+            item = RemoteManga("r2", "Palace Poison Chronicle", "", "A royal palace mystery", "", emptyList(), "", ""),
+            sourceId = "ext:1",
+            sourceName = "TestExt",
+            queryMatchedGenres = setOf("Historical", "Romance")
+        )
+
+        val ranked = RecommendationEngine.rankRemoteCandidates(
+            target = target,
+            candidates = listOf(singleBroad, multiHitA, multiHitB)
+        )
+
+        assertEquals(2, ranked.size)
+        assertEquals("r2", ranked[0].item.id)
+        assertEquals(3, ranked[0].matchedGenres.size)
+        assertEquals("r1", ranked[1].item.id)
+    }
 }

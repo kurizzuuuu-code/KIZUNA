@@ -112,11 +112,13 @@ fun MoreScreen(
     onBackup: () -> Unit,
     onRestore: () -> Unit,
     onOpenExtensions: () -> Unit,
+    onOpenDownloads: () -> Unit = {},
     onOpenReader: (String, String) -> Unit = { _, _ -> },
     vm: KizunaViewModel
 ) {
     val palette = LocalKizunaPalette.current
     val settings = state.settings
+    val downloads by vm.downloads.collectAsStateWithLifecycle()
     val installedExts by vm.installedExtensions.collectAsStateWithLifecycle()
     val availableExts by vm.availableExtensions.collectAsStateWithLifecycle()
     val checkingAppUpdate by vm.checkingAppUpdate.collectAsStateWithLifecycle()
@@ -133,7 +135,9 @@ fun MoreScreen(
 
     val localCount = remember(state.library) { state.library.count { it.source == "local" } }
     val offlineChapters = remember(state.library) {
-        state.library.sumOf { manga -> manga.chapters.count { it.pages.isNotEmpty() } }
+        state.library
+            .filter { it.source == "mangadex" || it.source.startsWith("ext:") || it.source.startsWith("novel:") }
+            .sumOf { manga -> manga.chapters.count { it.pages.isNotEmpty() } }
     }
     val updateCount = remember(availableExts, installedExts) {
         availableExts.count { ext ->
@@ -151,6 +155,55 @@ fun MoreScreen(
     ) {
         item {
             ScreenHeader(title = "settings", subtitle = "everything, mihon-style")
+        }
+
+        item {
+            val activeDl = downloads
+            WindowCard(
+                title = "downloads.sys",
+                badge = if (activeDl != null) "${activeDl.completedChapters}/${activeDl.totalChapters}" else "$offlineChapters saved",
+                titleIcon = Icons.Default.Download,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (activeDl != null) {
+                                "downloading ${activeDl.currentChapterTitle}"
+                            } else if (offlineChapters > 0) {
+                                "$offlineChapters offline chapter${if (offlineChapters == 1) "" else "s"} ready"
+                            } else {
+                                "Offline chapters & download queue"
+                            },
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = palette.cardText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            if (activeDl != null) {
+                                "${activeDl.completedChapters}/${activeDl.totalChapters} chapters · tap to manage"
+                            } else {
+                                "${vm.formatBytes(storage)} stored offline"
+                            },
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 7.sp,
+                            color = palette.cardTextSoft
+                        )
+                    }
+                    PixelButton(
+                        text = "open",
+                        icon = Icons.Default.Download,
+                        onClick = onOpenDownloads
+                    )
+                }
+            }
         }
 
         item {
@@ -744,15 +797,26 @@ fun MoreScreen(
                 ) { vm.updateSettings { it.copy(showTitlesInGrid = !it.showTitlesInGrid) } }
                 Spacer(Modifier.height(14.dp))
                 SettingToggle(
-                    title = "automatic library updates",
-                    subtitle = "check sources for new chapters in the background",
+                    title = "automatic background updates",
+                    subtitle = "check manga & novels in the background (battery-safe)",
                     checked = settings.autoUpdateLibrary
                 ) { vm.updateSettings { it.copy(autoUpdateLibrary = !it.autoUpdateLibrary) } }
+                SettingToggle(
+                    title = "live update scanner",
+                    subtitle = "auto-scan active titles when you open Kizuna (15m cooldown)",
+                    checked = settings.liveUpdateScanner
+                ) { vm.updateSettings { it.copy(liveUpdateScanner = !it.liveUpdateScanner) } }
+                SettingToggle(
+                    title = "chapter update notifications",
+                    subtitle = "notify when new manga or novel chapters drop",
+                    checked = settings.notifyChapterUpdates
+                ) { vm.updateSettings { it.copy(notifyChapterUpdates = !it.notifyChapterUpdates) } }
                 Spacer(Modifier.height(8.dp))
-                SettingLabel("update interval")
+                SettingLabel("background scan interval")
                 ChipRow(
                     options = listOf(
                         "manual" to "manual",
+                        "3h" to "3 hours",
                         "6h" to "6 hours",
                         "12h" to "12 hours",
                         "24h" to "daily"
@@ -762,10 +826,15 @@ fun MoreScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 SettingToggle(
-                    title = "only update unread titles",
-                    subtitle = "skip series you have finished",
+                    title = "skip completed & dropped",
+                    subtitle = "only scan ongoing manga & novels (saves data & battery)",
                     checked = settings.updateOnlyUnread
                 ) { vm.updateSettings { it.copy(updateOnlyUnread = !it.updateOnlyUnread) } }
+                SettingToggle(
+                    title = "auto-update on wi-fi only",
+                    subtitle = "avoid using mobile data for automatic scans",
+                    checked = settings.updateWifiOnly
+                ) { vm.updateSettings { it.copy(updateWifiOnly = !it.updateWifiOnly) } }
             }
         }
 
@@ -1084,7 +1153,15 @@ fun MoreScreen(
                         vm.updateSettings { it.copy(concurrentDownloads = value.toIntOrNull() ?: 3) }
                     }
                 )
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
+                PixelButton(
+                    text = "manage downloads ($offlineChapters)",
+                    icon = Icons.Default.Download,
+                    accent = Mist,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onOpenDownloads
+                )
+                Spacer(Modifier.height(10.dp))
                 Text(
                     "Downloads live in app storage under library/<title>/offline. Use the download icon on a chapter to save it.",
                     fontFamily = QuicksandFamily,
