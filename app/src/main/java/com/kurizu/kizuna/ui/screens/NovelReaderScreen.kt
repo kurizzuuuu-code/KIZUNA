@@ -2086,12 +2086,13 @@ fun NovelReaderScreen(
                                 else -> java.io.File(imgSrc)
                             }
                         )
-                        .size(coil.size.Size(coil.size.Dimension(2048), coil.size.Dimension(4096)))
+                        .size(coil.size.Size(coil.size.Dimension(3072), coil.size.Dimension(4096)))
                         .scale(coil.size.Scale.FIT)
-                        .allowHardware(false)
+                        .allowHardware(true)
                         .build(),
                     contentDescription = "Zoomed illustration",
                     contentScale = ContentScale.Fit,
+                    filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer(
@@ -2147,9 +2148,9 @@ private fun NovelInlineIllustration(
         }
         coil.request.ImageRequest.Builder(context)
             .data(data)
-            .size(coil.size.Size(coil.size.Dimension(1600), coil.size.Dimension(4096)))
+            .size(coil.size.Size(coil.size.Dimension(2160), coil.size.Dimension(4096)))
             .scale(coil.size.Scale.FIT)
-            .allowHardware(false)
+            .allowHardware(true)
             .crossfade(false)
             .build()
     }
@@ -2177,6 +2178,7 @@ private fun NovelInlineIllustration(
             model = request,
             contentDescription = "Novel illustration",
             contentScale = ContentScale.Fit,
+            filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
             placeholder = ColorPainter(mutedColor.copy(alpha = 0.15f)),
             error = ColorPainter(mutedColor.copy(alpha = 0.22f)),
             onSuccess = { state ->

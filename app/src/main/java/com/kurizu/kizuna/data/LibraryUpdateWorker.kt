@@ -76,8 +76,7 @@ class LibraryUpdateWorker(
 
         val globalGate = Semaphore(3)
         val sourceLocks = ConcurrentHashMap<String, Mutex>()
-        val changedMangas = ConcurrentHashMap<String, Manga>()
-        val summaries = java.util.Collections.synchronizedList(mutableListOf<UpdatedTitleSummary>())
+        val incomingByManga = ConcurrentHashMap<String, List<Chapter>>()
 
         coroutineScope {
             candidates.map { manga ->
@@ -85,34 +84,20 @@ class LibraryUpdateWorker(
                     val srcLock = sourceLocks.getOrPut(manga.source) { Mutex() }
                     srcLock.withLock {
                         globalGate.withPermit {
-                            val outcome = runCatching {
+                            val incoming = runCatching {
                                 withTimeout(18_000L) {
                                     when {
                                         manga.source.startsWith("ext:") ->
-                                            refreshExtension(extManager, manga)
+                                            fetchExtensionChapters(extManager, manga)
                                         manga.source.startsWith("novel:") ->
-                                            refreshNovel(manga)
+                                            fetchNovelChapters(manga)
                                         else ->
-                                            refreshMangaDex(api, manga)
+                                            fetchMangaDexChapters(api, manga)
                                     }
                                 }
                             }.getOrNull()
-                            if (outcome != null) {
-                                val (updatedManga, addedCount, newestTitle) = outcome
-                                if (updatedManga != null) {
-                                    changedMangas[manga.id] = updatedManga
-                                }
-                                if (addedCount > 0) {
-                                    summaries += UpdatedTitleSummary(
-                                        mangaId = manga.id,
-                                        title = manga.title,
-                                        isNovel = manga.isNovel,
-                                        newCount = addedCount,
-                                        latestChapterTitle = newestTitle,
-                                        latestChapterKey = (updatedManga ?: manga).chapters.maxByOrNull { it.addedAt }
-                                            ?.let { canonicalChapterKey(it) } ?: newestTitle
-                                    )
-                                }
+                            if (!incoming.isNullOrEmpty()) {
+                                incomingByManga[manga.id] = incoming
                             }
                             delay(120L)
                         }
@@ -121,22 +106,163 @@ class LibraryUpdateWorker(
             }.awaitAll()
         }
 
-        // Single batched state update & disk flush for zero write amplification
-        repo.replaceMangas(changedMangas, markUpdated = true)
+        // Atomically merge scanned chapters into the LIVE library state so concurrent reading
+        // progress or downloads are never overwritten by a stale pre-scan snapshot.
+        val mergedByManga = repo.mergeScannedChapters(incomingByManga, markUpdated = true)
         repo.flushPersist()
 
-        val foundList = summaries.toList()
+        val liveById = repo.state.value.library.associateBy { it.id }
+        val foundList = buildList {
+            mergedByManga.forEach { (mangaId, merged) ->
+                if (merged.addedCount <= 0) return@forEach
+                val liveManga = liveById[mangaId] ?: return@forEach
+                val newest = merged.newestAddedChapter
+                val newestTitle = newest?.title.orEmpty()
+                val newestKey = newest?.let { canonicalChapterKey(it) } ?: newestTitle
+                add(
+                    UpdatedTitleSummary(
+                        mangaId = liveManga.id,
+                        title = liveManga.title,
+                        isNovel = liveManga.isNovel,
+                        newCount = merged.addedCount,
+                        latestChapterTitle = newestTitle,
+                        latestChapterKey = newestKey
+                    )
+                )
+            }
+        }
+
+        // Honor "Auto-download new chapters" in background updates too (respecting Wi-Fi only).
+        if (settings.autoDownloadNewChapters && foundList.isNotEmpty() && (!settings.downloadOnlyOnWifi || isOnWifi(app))) {
+            var remainingBudget = 12
+            for ((mangaId, merged) in mergedByManga) {
+                if (remainingBudget <= 0) break
+                val liveManga = repo.state.value.library.firstOrNull { it.id == mangaId } ?: continue
+                for (ch in merged.addedChapters) {
+                    if (remainingBudget <= 0) break
+                    if (ch.pages.isNotEmpty()) continue
+                    val ok = runCatching {
+                        withTimeout(45_000L) {
+                            autoDownloadChapter(app, repo, api, extManager, liveManga, ch)
+                        }
+                    }.getOrDefault(false)
+                    if (ok) remainingBudget--
+                }
+            }
+            repo.flushPersist()
+        }
+
         if (foundList.isNotEmpty() && settings.notifyChapterUpdates) {
             postUpdateNotification(applicationContext, foundList)
         }
         Result.success()
     }
 
-    private suspend fun refreshMangaDex(api: MangaDexApi, manga: Manga): Triple<Manga?, Int, String> {
-        val remoteId = manga.remoteId ?: return Triple(null, 0, "")
+    private fun isOnWifi(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    private suspend fun autoDownloadChapter(
+        app: Application,
+        repo: KizunaRepository,
+        api: MangaDexApi,
+        extManager: ExtensionManager?,
+        manga: Manga,
+        chapter: Chapter
+    ): Boolean {
+        val dir = java.io.File(app.filesDir, "library/${manga.id}/offline/${chapter.id}")
+        val localPages: List<String> = when {
+            manga.source.startsWith("novel:") -> {
+                val source = NovelSourceRegistry.byId(manga.source) ?: return false
+                val chUrl = chapter.remoteId ?: return false
+                val paragraphs = source.fetchChapterText(chUrl)
+                if (paragraphs.isEmpty()) return false
+                dir.mkdirs()
+                val dest = java.io.File(dir, "chapter.txt")
+                dest.writeText(paragraphs.joinToString("\n\n"), Charsets.UTF_8)
+                listOf(dest.absolutePath)
+            }
+            manga.source == "mangadex" -> {
+                val remoteId = chapter.remoteId ?: return false
+                val urls = api.pages(remoteId)
+                if (urls.isEmpty()) return false
+                dir.mkdirs()
+                val saved = mutableListOf<String>()
+                urls.forEachIndexed { idx, url ->
+                    val rawExt = url.substringAfterLast('.').substringBefore('?').lowercase(java.util.Locale.US)
+                    val ext = if (rawExt in setOf("jpg", "jpeg", "png", "webp", "gif")) rawExt else "jpg"
+                    val dest = java.io.File(dir, "page_%04d.%s".format(java.util.Locale.US, idx + 1, ext))
+                    if (api.downloadPage(url, dest)) saved += dest.absolutePath
+                }
+                if (saved.size != urls.size) return false
+                saved
+            }
+            manga.source.startsWith("ext:") -> {
+                val sid = manga.source.removePrefix("ext:").toLongOrNull() ?: return false
+                val http = extManager?.sourceById(sid) as? eu.kanade.tachiyomi.source.online.HttpSource ?: return false
+                val sch = eu.kanade.tachiyomi.source.model.SChapter.create().apply {
+                    url = chapter.remoteId ?: return false
+                    name = chapter.title
+                }
+                val pages = http.getPageList(sch)
+                if (pages.isEmpty()) return false
+                dir.mkdirs()
+                val saved = mutableListOf<String>()
+                pages.forEachIndexed { idx, page ->
+                    val rawImgUrl = page.imageUrl ?: runCatching { http.getImageUrl(page) }.getOrNull().orEmpty()
+                    val imgUrl = when {
+                        rawImgUrl.startsWith("//") -> "https:$rawImgUrl"
+                        rawImgUrl.startsWith("/") -> http.baseUrl.trimEnd('/') + rawImgUrl
+                        else -> rawImgUrl.trim()
+                    }
+                    if (imgUrl.isBlank()) return false
+                    page.imageUrl = imgUrl
+                    val req = runCatching { http.buildImageRequest(page) }.getOrNull() ?: return false
+                    val rawExt = imgUrl.substringAfterLast('.').substringBefore('?').lowercase(java.util.Locale.US)
+                    val ext = if (rawExt in setOf("jpg", "jpeg", "png", "webp", "gif")) rawExt else "jpg"
+                    val dest = java.io.File(dir, "page_%04d.%s".format(java.util.Locale.US, idx + 1, ext))
+                    val temp = java.io.File(dir, dest.name + ".part")
+                    val ok = try {
+                        http.client.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) false
+                            else {
+                                val stream = resp.body?.byteStream() ?: return@use false
+                                stream.use { input -> temp.outputStream().use { input.copyTo(it, 65_536) } }
+                                if (temp.length() >= 12L) {
+                                    if (dest.exists()) dest.delete()
+                                    temp.renameTo(dest) || run { temp.copyTo(dest, true); true }
+                                } else false
+                            }
+                        }
+                    } finally {
+                        if (temp.exists()) runCatching { temp.delete() }
+                    }
+                    if (ok) saved += dest.absolutePath
+                }
+                if (saved.size != pages.size) return false
+                saved
+            }
+            else -> return false
+        }
+        val fresh = repo.state.value.library.firstOrNull { it.id == manga.id } ?: return false
+        repo.replaceManga(
+            fresh.copy(
+                chapters = fresh.chapters.map {
+                    if (it.id == chapter.id) it.copy(pages = localPages, pageCountHint = localPages.size) else it
+                }
+            )
+        )
+        return true
+    }
+
+    private suspend fun fetchMangaDexChapters(api: MangaDexApi, manga: Manga): List<Chapter> {
+        val remoteId = manga.remoteId ?: return emptyList()
         val remoteChapters = api.chapters(remoteId)
-        if (remoteChapters.isEmpty()) return Triple(null, 0, "")
-        val incoming = remoteChapters.map { rc ->
+        return remoteChapters.map { rc ->
             Chapter(
                 id = "mdx-${rc.id}",
                 title = rc.title.ifBlank { "Chapter ${rc.number}" },
@@ -146,29 +272,19 @@ class LibraryUpdateWorker(
                 addedAt = parseDate(rc.publishedAt)
             )
         }
-        val (finalChapters, addedCount) = mergeRemoteChapters(manga.chapters, incoming)
-        val newest = finalChapters.maxByOrNull { it.addedAt }?.title.orEmpty()
-        val updated = if (addedCount > 0 || finalChapters.size != manga.chapters.size) {
-            manga.copy(
-                chapters = finalChapters,
-                latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: manga.latestAt
-            )
-        } else null
-        return Triple(updated, addedCount, newest)
     }
 
-    private suspend fun refreshExtension(extManager: ExtensionManager?, manga: Manga): Triple<Manga?, Int, String> {
-        val remoteUrl = manga.remoteId?.takeIf { it.isNotBlank() } ?: return Triple(null, 0, "")
-        val sourceId = manga.source.removePrefix("ext:").toLongOrNull() ?: return Triple(null, 0, "")
-        val source = extManager?.sourceById(sourceId) ?: return Triple(null, 0, "")
+    private suspend fun fetchExtensionChapters(extManager: ExtensionManager?, manga: Manga): List<Chapter> {
+        val remoteUrl = manga.remoteId?.takeIf { it.isNotBlank() } ?: return emptyList()
+        val sourceId = manga.source.removePrefix("ext:").toLongOrNull() ?: return emptyList()
+        val source = extManager?.sourceById(sourceId) ?: return emptyList()
         val smanga = SManga.create().apply {
             url = remoteUrl
             title = manga.title
         }
         // Lightweight chapter-only fetch during background scans to cut HTTP calls in half
         val update = source.getMangaUpdate(smanga, emptyList(), false, true)
-        if (update.chapters.isEmpty()) return Triple(null, 0, "")
-        val incoming = update.chapters.map { sch ->
+        return update.chapters.map { sch ->
             val num = if (sch.chapter_number >= 0f) sch.chapter_number.toString().removeSuffix(".0")
             else extractChapterNumber(sch.name).orEmpty()
             val ts = if (sch.date_upload <= 0L) System.currentTimeMillis()
@@ -184,24 +300,15 @@ class LibraryUpdateWorker(
                 scanlator = sch.scanlator.orEmpty()
             )
         }
-        val (finalChapters, addedCount) = mergeRemoteChapters(manga.chapters, incoming)
-        val newest = finalChapters.maxByOrNull { it.addedAt }?.title.orEmpty()
-        val updated = if (addedCount > 0 || finalChapters.size != manga.chapters.size) {
-            manga.copy(
-                chapters = finalChapters,
-                latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: manga.latestAt
-            )
-        } else null
-        return Triple(updated, addedCount, newest)
     }
 
-    private fun refreshNovel(manga: Manga): Triple<Manga?, Int, String> {
-        val source = NovelSourceRegistry.byId(manga.source) ?: return Triple(null, 0, "")
-        val remoteId = manga.remoteId ?: return Triple(null, 0, "")
+    private fun fetchNovelChapters(manga: Manga): List<Chapter> {
+        val source = NovelSourceRegistry.byId(manga.source) ?: return emptyList()
+        val remoteId = manga.remoteId ?: return emptyList()
         val detail = source.fetchDetail(remoteId)
-        if (detail.chapters.isEmpty()) return Triple(null, 0, "")
+        if (detail.chapters.isEmpty()) return emptyList()
         val now = System.currentTimeMillis()
-        val incoming = detail.chapters.mapIndexed { idx, ch ->
+        return detail.chapters.mapIndexed { idx, ch ->
             Chapter(
                 id = "nov-${source.id}-${ch.url.hashCode().toUInt()}",
                 title = ch.title,
@@ -212,15 +319,6 @@ class LibraryUpdateWorker(
                 addedAt = now + idx
             )
         }
-        val (finalChapters, addedCount) = mergeRemoteChapters(manga.chapters, incoming)
-        val newest = finalChapters.maxByOrNull { it.addedAt }?.title.orEmpty()
-        val updated = if (addedCount > 0 || finalChapters.size != manga.chapters.size) {
-            manga.copy(
-                chapters = finalChapters,
-                latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: manga.latestAt
-            )
-        } else null
-        return Triple(updated, addedCount, newest)
     }
 
     companion object {

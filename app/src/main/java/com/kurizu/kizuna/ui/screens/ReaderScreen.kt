@@ -80,6 +80,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.input.key.Key
@@ -89,8 +90,11 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -108,8 +112,10 @@ import com.kurizu.kizuna.data.AutoCropBordersTransformation
 import com.kurizu.kizuna.data.Bookmark
 import com.kurizu.kizuna.data.Chapter
 import com.kurizu.kizuna.data.Manga
+import com.kurizu.kizuna.data.PageTileRequest
 import com.kurizu.kizuna.data.PersistedState
 import com.kurizu.kizuna.data.Settings
+import com.kurizu.kizuna.data.TallImageTiling
 import com.kurizu.kizuna.ui.components.IconButtonPixel
 import com.kurizu.kizuna.ui.components.KizunaChip
 import com.kurizu.kizuna.ui.components.KizunaLoadingMascot
@@ -1146,7 +1152,12 @@ private fun ReaderBody(
                                     }
                                     if (itemIdx >= 0) listState.scrollToItem(itemIdx)
                                 } else {
-                                    pagerState.scrollToPage(target)
+                                    val slot = if (doublePageActive) {
+                                        (target / 2).coerceIn(0, (spreads.lastIndex).coerceAtLeast(0))
+                                    } else {
+                                        target
+                                    }
+                                    pagerState.scrollToPage(slot)
                                 }
                             }
                         },
@@ -1278,11 +1289,12 @@ private fun ZoomablePage(
     onTapCenter: () -> Unit
 ) {
     val context = LocalContext.current
-    var scale by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
-    var attempt by remember(src) { mutableIntStateOf(0) }
-    var failed by remember(src, attempt) { mutableStateOf(false) }
-    var loading by remember(src, attempt) { mutableStateOf(true) }
+    var scale by remember(fallbackSrc) { mutableFloatStateOf(1f) }
+    var offset by remember(fallbackSrc) { mutableStateOf(Offset.Zero) }
+    var attempt by remember(fallbackSrc) { mutableIntStateOf(0) }
+    var failed by remember(fallbackSrc, attempt) { mutableStateOf(false) }
+    var loading by remember(fallbackSrc, attempt) { mutableStateOf(true) }
+    var lockedSrc by remember(fallbackSrc, attempt) { mutableStateOf<String?>(null) }
 
     Box(
         Modifier
@@ -1297,8 +1309,16 @@ private fun ZoomablePage(
                         if (scale > 1f || event.changes.size > 1) {
                             val next = (scale * zoom).coerceIn(1f, 4f)
                             if (next != scale) scale = next
-                            if (next > 1f && pan != Offset.Zero) offset += pan
-                            if (next <= 1.01f) offset = Offset.Zero
+                            if (next > 1.01f && pan != Offset.Zero) {
+                                val maxX = (size.width * (next - 1f)) / 2f
+                                val maxY = (size.height * (next - 1f)) / 2f
+                                offset = Offset(
+                                    x = (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                    y = (offset.y + pan.y).coerceIn(-maxY, maxY)
+                                )
+                            } else if (next <= 1.01f) {
+                                offset = Offset.Zero
+                            }
                             event.changes.forEach { it.consume() }
                         }
                     } while (event.changes.any { it.pressed })
@@ -1344,7 +1364,7 @@ private fun ZoomablePage(
                 ),
             contentAlignment = Alignment.Center
         ) {
-            val activeSrc = if (attempt > 0) fallbackSrc else src
+            val activeSrc = if (attempt > 0) fallbackSrc else (lockedSrc ?: src)
             val pageRequest = remember(activeSrc, attempt, cropBorders) {
                 val data: Any = when {
                     activeSrc.startsWith("asset:") -> "file:///android_asset/" + activeSrc.removePrefix("asset:")
@@ -1354,9 +1374,9 @@ private fun ZoomablePage(
                 }
                 coil.request.ImageRequest.Builder(context)
                     .data(data)
-                    .size(coil.size.Size(coil.size.Dimension(2048), coil.size.Dimension(4096)))
+                    .size(coil.size.Size(coil.size.Dimension(3072), coil.size.Dimension(4096)))
                     .scale(coil.size.Scale.FIT)
-                    .allowHardware(false)
+                    .allowHardware(!cropBorders)
                     .crossfade(false)
                     .apply {
                         if (cropBorders) {
@@ -1373,12 +1393,14 @@ private fun ZoomablePage(
                 model = pageRequest,
                 contentDescription = null,
                 contentScale = contentScale,
+                filterQuality = FilterQuality.Medium,
                 colorFilter = readerColorFilter(filter),
                 onLoading = {
-                    loading = true
+                    if (lockedSrc == null) loading = true
                     failed = false
                 },
                 onSuccess = {
+                    lockedSrc = activeSrc
                     loading = false
                     failed = false
                 },
@@ -1419,44 +1441,46 @@ private fun VerticalPage(
     var failed by remember(fallbackSrc, attempt) { mutableStateOf(false) }
     var loading by remember(fallbackSrc, attempt) { mutableStateOf(true) }
     var aspectRatio by remember(fallbackSrc) { mutableStateOf<Float?>(null) }
+    var lockedNonTiledSrc by remember(fallbackSrc, attempt) { mutableStateOf<String?>(null) }
+    var tilePlan by remember(fallbackSrc, attempt) { mutableStateOf<TallImageTiling.TilePlan?>(null) }
+    var diskCacheInspectKey by remember(fallbackSrc, attempt) { mutableStateOf<String?>(null) }
+    var tileFallbackToSingle by remember(fallbackSrc, attempt) { mutableStateOf(false) }
 
-    val activeSrc = if (attempt > 0) fallbackSrc else src
-    val request = remember(activeSrc, attempt, cropBorders) {
-        val data: Any = when {
-            activeSrc.startsWith("asset:") -> "file:///android_asset/" + activeSrc.removePrefix("asset:")
-            activeSrc.startsWith("http") -> activeSrc
-            activeSrc.isBlank() -> ""
-            else -> java.io.File(activeSrc)
+    // Inspect local files immediately (downloaded chapters, CBZ/PDF, or prefetched extension pages)
+    // so tall webtoon/manhwa strips render in crisp native-resolution tiles without downsampling.
+    val localFileCandidate = when {
+        attempt > 0 -> fallbackSrc.takeUnless { it.startsWith("http") || it.startsWith("asset:") || it.isBlank() }
+        !src.startsWith("http") && !src.startsWith("asset:") && src.isNotBlank() -> src
+        else -> null
+    }
+    LaunchedEffect(localFileCandidate, attempt, tileFallbackToSingle) {
+        if (localFileCandidate == null || tileFallbackToSingle) return@LaunchedEffect
+        if (tilePlan?.isDiskCacheKey == false && tilePlan?.source == localFileCandidate) return@LaunchedEffect
+        val plan = TallImageTiling.planForLocalFile(localFileCandidate)
+        if (plan != null) {
+            tilePlan = plan
+            aspectRatio = plan.fullWidth.toFloat() / plan.fullHeight.toFloat()
+            loading = false
+            failed = false
         }
-        coil.request.ImageRequest.Builder(context)
-            .data(data)
-            .size(coil.size.Size(coil.size.Dimension(1600), coil.size.Dimension(4096)))
-            .scale(coil.size.Scale.FIT)
-            .allowHardware(false)
-            .crossfade(false)
-            .apply {
-                if (cropBorders) {
-                    transformations(AutoCropBordersTransformation())
-                }
-                if (attempt > 0 && activeSrc.startsWith("http")) {
-                    memoryCacheKey("$activeSrc#retry$attempt")
-                    diskCacheKey("$activeSrc#retry$attempt")
-                }
-            }
-            .build()
     }
 
-    val imageModifier = if (aspectRatio != null) {
-        Modifier
-            .fillMaxWidth()
-            .aspectRatio(aspectRatio!!)
-            .background(Ink)
-    } else {
-        Modifier
-            .fillMaxWidth()
-            .height(360.dp)
-            .background(Ink)
+    // For live HTTP images (e.g., MangaDex webtoons or before prefetch completes), inspect Coil's
+    // raw disk-cache file once downloaded and seamlessly upgrade tall strips to full-res tiles.
+    LaunchedEffect(diskCacheInspectKey, attempt, tileFallbackToSingle) {
+        val key = diskCacheInspectKey ?: return@LaunchedEffect
+        if (tileFallbackToSingle || tilePlan != null) return@LaunchedEffect
+        val plan = TallImageTiling.planForDiskCacheKey(coil.Coil.imageLoader(context), key)
+        if (plan != null && tilePlan == null) {
+            tilePlan = plan
+            aspectRatio = plan.fullWidth.toFloat() / plan.fullHeight.toFloat()
+            loading = false
+            failed = false
+        }
     }
+
+    val activeSrc = if (attempt > 0) fallbackSrc else (lockedNonTiledSrc ?: src)
+    val activePlan = tilePlan?.takeUnless { tileFallbackToSingle }
 
     Box(
         Modifier
@@ -1469,39 +1493,164 @@ private fun VerticalPage(
             },
         contentAlignment = Alignment.Center
     ) {
-        AsyncImage(
-            model = request,
-            contentDescription = null,
-            contentScale = contentScale,
-            colorFilter = readerColorFilter(filter),
-            onLoading = {
-                if (aspectRatio == null) loading = true
-                failed = false
-            },
-            onSuccess = { state ->
-                val size = state.painter.intrinsicSize
-                if (size.width > 0f && size.height > 0f) {
-                    aspectRatio = (size.width / size.height).coerceIn(0.05f, 10f)
+        if (activePlan != null) {
+            TiledVerticalImage(
+                plan = activePlan,
+                filter = filter,
+                onEvictedFallback = {
+                    tileFallbackToSingle = true
+                    tilePlan = null
                 }
-                loading = false
-                failed = false
-            },
-            onError = { err ->
-                android.util.Log.w("KizunaImg", "Vertical image failed ($activeSrc): ${err.result.throwable}")
-                if (attempt == 0 && src != fallbackSrc && fallbackSrc.isNotBlank()) {
-                    attempt++
-                } else {
+            )
+        } else {
+            val request = remember(activeSrc, attempt, cropBorders) {
+                val data: Any = when {
+                    activeSrc.startsWith("asset:") -> "file:///android_asset/" + activeSrc.removePrefix("asset:")
+                    activeSrc.startsWith("http") -> activeSrc
+                    activeSrc.isBlank() -> ""
+                    else -> java.io.File(activeSrc)
+                }
+                coil.request.ImageRequest.Builder(context)
+                    .data(data)
+                    .size(coil.size.Size(coil.size.Dimension(2160), coil.size.Dimension(4096)))
+                    .scale(coil.size.Scale.FIT)
+                    .allowHardware(!cropBorders)
+                    .crossfade(false)
+                    .apply {
+                        if (cropBorders) {
+                            transformations(AutoCropBordersTransformation())
+                        }
+                        if (attempt > 0 && activeSrc.startsWith("http")) {
+                            memoryCacheKey("$activeSrc#retry$attempt")
+                            diskCacheKey("$activeSrc#retry$attempt")
+                        }
+                    }
+                    .build()
+            }
+
+            val imageModifier = if (aspectRatio != null) {
+                Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(aspectRatio!!)
+                    .background(Ink)
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .height(360.dp)
+                    .background(Ink)
+            }
+
+            AsyncImage(
+                model = request,
+                contentDescription = null,
+                contentScale = contentScale,
+                filterQuality = FilterQuality.Medium,
+                colorFilter = readerColorFilter(filter),
+                onLoading = {
+                    if (aspectRatio == null) loading = true
+                    failed = false
+                },
+                onSuccess = { state ->
+                    val size = state.painter.intrinsicSize
+                    if (size.width > 0f && size.height > 0f) {
+                        aspectRatio = (size.width / size.height).coerceIn(0.01f, 10f)
+                    }
+                    lockedNonTiledSrc = activeSrc
                     loading = false
-                    failed = true
-                }
-            },
-            modifier = imageModifier
-        )
-        if (loading) {
-            KizunaLoadingMascot(size = 76.dp, showBar = true)
+                    failed = false
+                    if (!tileFallbackToSingle && tilePlan == null && activeSrc.startsWith("http")) {
+                        val key = state.result.diskCacheKey ?: activeSrc
+                        if (diskCacheInspectKey != key) {
+                            diskCacheInspectKey = key
+                        }
+                    }
+                },
+                onError = { err ->
+                    android.util.Log.w("KizunaImg", "Vertical image failed ($activeSrc): ${err.result.throwable}")
+                    if (attempt == 0 && src != fallbackSrc && fallbackSrc.isNotBlank()) {
+                        attempt++
+                    } else {
+                        loading = false
+                        failed = true
+                    }
+                },
+                modifier = imageModifier
+            )
+            if (loading) {
+                KizunaLoadingMascot(size = 76.dp, showBar = true)
+            }
+            if (failed) {
+                PageRetry { attempt++ }
+            }
         }
-        if (failed) {
-            PageRetry { attempt++ }
+    }
+}
+
+@Composable
+private fun TiledVerticalImage(
+    plan: TallImageTiling.TilePlan,
+    filter: String,
+    onEvictedFallback: () -> Unit
+) {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+    val screenHeightPx = with(density) { configuration.screenHeightDp.dp.toPx() }.coerceAtLeast(1000f)
+    val colorFilter = readerColorFilter(filter)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Ink)
+    ) {
+        plan.slices.forEach { slice ->
+            var nearViewport by remember(plan.source, slice.index) { mutableStateOf(false) }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(slice.aspectRatio)
+                    .onGloballyPositioned { coords ->
+                        val bounds = coords.boundsInWindow()
+                        val visible = bounds.bottom >= -screenHeightPx * 1.25f &&
+                            bounds.top <= screenHeightPx * 2.25f
+                        if (visible != nearViewport) {
+                            nearViewport = visible
+                        }
+                    }
+            ) {
+                if (nearViewport) {
+                    val tileRequest = remember(plan.source, plan.isDiskCacheKey, slice) {
+                        coil.request.ImageRequest.Builder(context)
+                            .data(
+                                PageTileRequest(
+                                    source = plan.source,
+                                    isDiskCacheKey = plan.isDiskCacheKey,
+                                    top = slice.top,
+                                    bottom = slice.bottom,
+                                    width = slice.width,
+                                    sampleSize = slice.sampleSize
+                                )
+                            )
+                            .size(coil.size.Size.ORIGINAL)
+                            .allowHardware(true)
+                            .crossfade(false)
+                            .build()
+                    }
+                    AsyncImage(
+                        model = tileRequest,
+                        contentDescription = null,
+                        contentScale = ContentScale.FillBounds,
+                        filterQuality = FilterQuality.Medium,
+                        colorFilter = colorFilter,
+                        onError = {
+                            if (plan.isDiskCacheKey) {
+                                onEvictedFallback()
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
         }
     }
 }

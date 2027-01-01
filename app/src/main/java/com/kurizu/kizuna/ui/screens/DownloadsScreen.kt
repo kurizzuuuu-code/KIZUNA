@@ -25,6 +25,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -127,7 +129,7 @@ fun DownloadsScreen(
                 } else 0f
                 WindowCard(
                     title = "download.sys",
-                    badge = "${dl.completedChapters}/${dl.totalChapters}",
+                    badge = if (dl.paused) "paused · ${dl.completedChapters}/${dl.totalChapters}" else "${dl.completedChapters}/${dl.totalChapters}",
                     titleIcon = Icons.Default.Download,
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -142,9 +144,13 @@ fun DownloadsScreen(
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        buildString {
-                            append("saving ${dl.currentChapterTitle}")
-                            if (dl.totalPages > 0) append(" · ${dl.currentPage}/${dl.totalPages} pages")
+                        if (dl.paused) {
+                            "paused · tap resume to continue queue"
+                        } else {
+                            buildString {
+                                append("saving ${dl.currentChapterTitle}")
+                                if (dl.totalPages > 0) append(" · ${dl.currentPage}/${dl.totalPages} pages")
+                            }
                         },
                         fontFamily = SilkscreenFamily,
                         fontSize = 7.sp,
@@ -155,17 +161,25 @@ fun DownloadsScreen(
                     Spacer(Modifier.height(8.dp))
                     PixelProgress(chapterProgress, height = 10.dp)
                     Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         PixelButton(
-                            text = "cancel current",
+                            text = if (dl.paused) "resume" else "pause",
+                            icon = if (dl.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                            accent = if (dl.paused) com.kurizu.kizuna.ui.theme.Lime else Mist,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            vm.togglePauseDownloads()
+                        }
+                        PixelButton(
+                            text = "skip",
                             icon = Icons.Default.Close,
                             accent = Mist,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(0.85f)
                         ) {
                             vm.cancelChapterDownload(dl.currentChapterId)
                         }
                         PixelButton(
-                            text = "cancel all",
+                            text = "stop all",
                             icon = Icons.Default.Close,
                             accent = PinkHot,
                             modifier = Modifier.weight(1f)
@@ -328,7 +342,8 @@ fun DownloadsScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    "${chapter.pages.size} pages · offline",
+                                    if (manga.isNovel) "light novel · offline"
+                                    else "${chapter.pages.size} pages · offline",
                                     fontFamily = SilkscreenFamily,
                                     fontSize = 7.sp,
                                     color = palette.cardTextSoft

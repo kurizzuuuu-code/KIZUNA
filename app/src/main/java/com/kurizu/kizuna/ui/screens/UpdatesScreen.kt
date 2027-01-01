@@ -1,5 +1,10 @@
 package com.kurizu.kizuna.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,10 +52,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kurizu.kizuna.KizunaViewModel
 import com.kurizu.kizuna.data.Chapter
@@ -90,6 +97,7 @@ fun UpdatesScreen(
     onBrowse: () -> Unit,
     vm: KizunaViewModel
 ) {
+    val context = LocalContext.current
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val scanState by vm.updateScanState.collectAsStateWithLifecycle()
     val downloads by vm.downloads.collectAsStateWithLifecycle()
@@ -97,10 +105,17 @@ fun UpdatesScreen(
     val listState = rememberLazyListState()
     val scrollScope = rememberCoroutineScope()
 
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        vm.updateSettings { it.copy(notifyChapterUpdates = granted) }
+    }
+
     val allUpdates = remember(state.library) {
         state.library.mapNotNull { manga ->
-            val chapter = manga.chapters.maxByOrNull { it.addedAt } ?: return@mapNotNull null
-            manga to chapter
+            val latest = manga.chapters.maxByOrNull { it.addedAt } ?: return@mapNotNull null
+            val nextUnread = manga.readingOrderChapters.firstOrNull { !it.read } ?: latest
+            Triple(manga, latest, nextUnread)
         }.sortedByDescending { it.second.addedAt }
     }
 
@@ -111,6 +126,33 @@ fun UpdatesScreen(
             "unread" -> allUpdates.filter { !it.second.read || it.first.unreadCount > 0 }
             else -> allUpdates
         }
+    }
+
+    val groupedUpdates = remember(visibleUpdates) {
+        val now = System.currentTimeMillis()
+        val cal = java.util.Calendar.getInstance().apply {
+            timeInMillis = now
+            set(java.util.Calendar.HOUR_OF_DAY, 0)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val todayStart = cal.timeInMillis
+        val yesterdayStart = todayStart - 86_400_000L
+        val weekStart = todayStart - 7L * 86_400_000L
+
+        val buckets = LinkedHashMap<String, MutableList<Triple<Manga, Chapter, Chapter>>>()
+        visibleUpdates.forEach { entry ->
+            val ts = entry.second.addedAt
+            val label = when {
+                ts >= todayStart -> "today"
+                ts >= yesterdayStart -> "yesterday"
+                ts >= weekStart -> "this week"
+                else -> "earlier"
+            }
+            buckets.getOrPut(label) { mutableListOf() }.add(entry)
+        }
+        buckets.toList()
     }
 
     val onlineMangaCount = remember(state.library) {
@@ -288,7 +330,14 @@ fun UpdatesScreen(
                                     text = if (settings.notifyChapterUpdates) "alerts: on" else "alerts: off",
                                     selected = settings.notifyChapterUpdates
                                 ) {
-                                    vm.updateSettings { it.copy(notifyChapterUpdates = !it.notifyChapterUpdates) }
+                                    if (!settings.notifyChapterUpdates &&
+                                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        vm.updateSettings { it.copy(notifyChapterUpdates = !it.notifyChapterUpdates) }
+                                    }
                                 }
                                 KizunaChip(
                                     text = if (settings.liveUpdateScanner) "live: on" else "live: off",
@@ -300,6 +349,12 @@ fun UpdatesScreen(
                                     text = "bg: ${if (!settings.autoUpdateLibrary || settings.updateInterval == "manual") "off" else settings.updateInterval}",
                                     selected = settings.autoUpdateLibrary && settings.updateInterval != "manual"
                                 ) { cycleInterval() }
+                                if (onlineCount > 0) {
+                                    KizunaChip(
+                                        text = "dl new",
+                                        selected = false
+                                    ) { vm.downloadAllNewUpdates() }
+                                }
                             }
 
                             if (scanState.recentDrops.isNotEmpty()) {
@@ -370,23 +425,35 @@ fun UpdatesScreen(
                         }
                     }
 
-                    items(visibleUpdates, key = { it.first.id }) { (manga, chapter) ->
-                        val canDownload = chapter.pages.isEmpty() && (
-                            (manga.source == "mangadex" && chapter.remoteId != null) ||
-                                manga.source.startsWith("ext:") ||
-                                (manga.source.startsWith("novel:") && chapter.remoteId != null)
+                    groupedUpdates.forEach { (sectionLabel, entries) ->
+                        item(key = "sec:$sectionLabel") {
+                            Text(
+                                "$sectionLabel · ${entries.size}",
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 8.sp,
+                                color = Lilac,
+                                modifier = Modifier.padding(top = 4.dp, bottom = 2.dp, start = 2.dp)
                             )
-                        val isDownloading = downloads?.currentChapterId == chapter.id ||
-                            chapter.id in (downloads?.queuedChapterIds ?: emptySet())
-                        UpdateRow(
-                            manga = manga,
-                            chapter = chapter,
-                            canDownload = canDownload,
-                            isDownloading = isDownloading,
-                            onDownload = { vm.downloadChapter(manga.id, chapter.id) },
-                            onOpen = { onOpenReader(manga.id, chapter.id) },
-                            onLongPress = { onOpenManga(manga.id) }
-                        )
+                        }
+                        items(entries, key = { it.first.id }) { (manga, latestChapter, targetChapter) ->
+                            val canDownload = targetChapter.pages.isEmpty() && (
+                                (manga.source == "mangadex" && targetChapter.remoteId != null) ||
+                                    manga.source.startsWith("ext:") ||
+                                    (manga.source.startsWith("novel:") && targetChapter.remoteId != null)
+                                )
+                            val isDownloading = downloads?.currentChapterId == targetChapter.id ||
+                                targetChapter.id in (downloads?.queuedChapterIds ?: emptySet())
+                            UpdateRow(
+                                manga = manga,
+                                latestChapter = latestChapter,
+                                targetChapter = targetChapter,
+                                canDownload = canDownload,
+                                isDownloading = isDownloading,
+                                onDownload = { vm.downloadChapter(manga.id, targetChapter.id) },
+                                onOpen = { onOpenReader(manga.id, targetChapter.id) },
+                                onLongPress = { onOpenManga(manga.id) }
+                            )
+                        }
                     }
 
                     if (visibleUpdates.isNotEmpty()) {
@@ -435,7 +502,8 @@ fun UpdatesScreen(
 @Composable
 private fun UpdateRow(
     manga: Manga,
-    chapter: Chapter,
+    latestChapter: Chapter,
+    targetChapter: Chapter,
     canDownload: Boolean,
     isDownloading: Boolean,
     onDownload: () -> Unit,
@@ -444,6 +512,11 @@ private fun UpdateRow(
 ) {
     val palette = LocalKizunaPalette.current
     val resolvedSource = rememberSourceLabel(manga.source)
+    val chapterSubtitle = if (targetChapter.id != latestChapter.id) {
+        "next: ${targetChapter.title} · latest: ${latestChapter.title}"
+    } else {
+        latestChapter.title
+    }
     Box(
         Modifier
             .fillMaxWidth()
@@ -503,7 +576,7 @@ private fun UpdateRow(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    chapter.title,
+                    chapterSubtitle,
                     fontFamily = QuicksandFamily,
                     fontSize = 12.sp,
                     color = palette.cardTextSoft,
@@ -512,7 +585,7 @@ private fun UpdateRow(
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    "$resolvedSource · ${relativeTime(chapter.addedAt)}",
+                    "$resolvedSource · ${relativeTime(latestChapter.addedAt)}",
                     fontFamily = SilkscreenFamily,
                     fontSize = 7.sp,
                     color = Lilac,
@@ -520,7 +593,7 @@ private fun UpdateRow(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            if (!chapter.read || manga.unreadCount > 0) {
+            if (!latestChapter.read || manga.unreadCount > 0) {
                 val badgeLabel = if (manga.unreadCount > 1) "+${manga.unreadCount}" else "new"
                 Text(
                     badgeLabel,
@@ -530,7 +603,7 @@ private fun UpdateRow(
                     modifier = Modifier
                         .padding(horizontal = 6.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(if (!chapter.read) Lime else LocalAccent.current)
+                        .background(if (!latestChapter.read) Lime else LocalAccent.current)
                         .border(1.5.dp, Ink, RoundedCornerShape(6.dp))
                         .padding(horizontal = 5.dp, vertical = 2.dp)
                 )

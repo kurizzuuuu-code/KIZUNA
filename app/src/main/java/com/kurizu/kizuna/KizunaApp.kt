@@ -9,6 +9,8 @@ import coil.decode.ImageDecoderDecoder
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.kurizu.kizuna.data.ImageHeaders
+import com.kurizu.kizuna.data.PageTileFetcher
+import com.kurizu.kizuna.data.PageTileKeyer
 import eu.kanade.tachiyomi.ExtensionHost
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
@@ -22,6 +24,8 @@ class KizunaApp : Application(), ImageLoaderFactory {
 
     override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
         .components {
+            add(PageTileKeyer())
+            add(PageTileFetcher.Factory(this@KizunaApp))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 add(ImageDecoderDecoder.Factory())
             } else {
@@ -29,6 +33,13 @@ class KizunaApp : Application(), ImageLoaderFactory {
             }
         }
         .okHttpClient {
+            val defaultAccept = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+            } else {
+                // Android < 12 lacks native AVIF decoding; advertising image/avif makes CDNs
+                // (Cloudflare Polish, Imgix, BunnyCDN) serve undecodable AVIF responses.
+                "image/webp,image/apng,image/*,*/*;q=0.8"
+            }
             OkHttpClient.Builder()
                 .cookieJar(ExtensionHost.network.cookieJar)
                 .addInterceptor { chain ->
@@ -42,7 +53,7 @@ class KizunaApp : Application(), ImageLoaderFactory {
                         builder.header("User-Agent", ExtensionHost.network.defaultUserAgentProvider())
                     }
                     if (request.header("Accept") == null && !extra.containsKey("accept")) {
-                        builder.header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                        builder.header("Accept", defaultAccept)
                     }
                     chain.proceed(builder.build())
                 }
@@ -56,13 +67,13 @@ class KizunaApp : Application(), ImageLoaderFactory {
         .crossfade(180)
         .memoryCache {
             MemoryCache.Builder(this)
-                .maxSizePercent(0.18)
+                .maxSizePercent(0.22)
                 .build()
         }
         .diskCache {
             DiskCache.Builder()
                 .directory(cacheDir.resolve("image_cache"))
-                .maxSizeBytes(96L * 1024 * 1024)
+                .maxSizeBytes(160L * 1024 * 1024)
                 .build()
         }
         .build()

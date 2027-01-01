@@ -99,7 +99,8 @@ data class DownloadProgress(
     val totalChapters: Int,
     val currentPage: Int = 0,
     val totalPages: Int = 0,
-    val queuedItems: List<Pair<String, String>> = emptyList()
+    val queuedItems: List<Pair<String, String>> = emptyList(),
+    val paused: Boolean = false
 ) {
     val queuedChapterIds: Set<String> get() = queuedItems.map { it.second }.toSet()
 }
@@ -189,11 +190,15 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _downloads = MutableStateFlow<DownloadProgress?>(null)
     val downloads = _downloads.asStateFlow()
+    private val _downloadsPaused = MutableStateFlow(false)
+    val downloadsPaused = _downloadsPaused.asStateFlow()
     private val downloadLock = Any()
     private val downloadQueue = mutableListOf<Pair<String, String>>()
     private val activeDownloadCalls = java.util.concurrent.ConcurrentHashMap.newKeySet<okhttp3.Call>()
     private var downloadJob: Job? = null
     private var activeChapterJob: Job? = null
+    @Volatile
+    private var cancelledActiveChapterId: String? = null
     private var downloadBatchCompleted = 0
     private var downloadBatchTotal = 0
 
@@ -263,6 +268,14 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun isNetworkAvailable(): Boolean {
+        val cm = getApplication<Application>().getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+            as? android.net.ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
     private fun isOnWifi(): Boolean {
         val cm = getApplication<Application>().getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
             as? android.net.ConnectivityManager ?: return true
@@ -299,6 +312,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     private fun maybeAutoUpdate() {
         val settings = state.value.settings
         if (!settings.autoUpdateLibrary && !settings.liveUpdateScanner) return
+        if (!isNetworkAvailable()) return
         if (settings.updateWifiOnly && !isOnWifi()) return
         val intervalMs = when {
             settings.liveUpdateScanner -> 15L * 60 * 1000L
@@ -427,6 +441,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteManga(mangaId: String) {
+        purgeDeletedFromDownloads(setOf(mangaId))
         viewModelScope.launch {
             repo.deleteManga(mangaId)
             _message.emit("Removed from your shelf.")
@@ -436,11 +451,41 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteMangas(mangaIds: Set<String>) {
         if (mangaIds.isEmpty()) return
+        purgeDeletedFromDownloads(mangaIds)
         viewModelScope.launch {
             repo.deleteMangas(mangaIds)
             val count = mangaIds.size
             _message.emit("Removed $count title${if (count == 1) "" else "s"} from your shelf.")
             refreshStorage()
+        }
+    }
+
+    private fun purgeDeletedFromDownloads(mangaIds: Set<String>) {
+        var cancelActive = false
+        synchronized(downloadLock) {
+            val before = downloadQueue.size
+            downloadQueue.removeAll { it.first in mangaIds }
+            val removed = before - downloadQueue.size
+            if (removed > 0) {
+                downloadBatchTotal = (downloadBatchTotal - removed).coerceAtLeast(downloadBatchCompleted)
+            }
+            val current = _downloads.value
+            if (current != null) {
+                if (current.mangaId in mangaIds) {
+                    cancelActive = true
+                    cancelledActiveChapterId = current.currentChapterId
+                } else if (removed > 0) {
+                    _downloads.value = current.copy(
+                        totalChapters = downloadBatchTotal,
+                        queuedItems = downloadQueue.toList()
+                    )
+                }
+            }
+        }
+        if (cancelActive) {
+            activeDownloadCalls.forEach { runCatching { it.cancel() } }
+            activeDownloadCalls.clear()
+            activeChapterJob?.cancel()
         }
     }
 
@@ -1071,11 +1116,15 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
 
             val globalGate = Semaphore(3)
             val sourceLocks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
-            val changedMangas = java.util.concurrent.ConcurrentHashMap<String, Manga>()
-            val foundDrops = java.util.Collections.synchronizedList(mutableListOf<com.kurizu.kizuna.data.UpdatedTitleSummary>())
+            val incomingByManga = java.util.concurrent.ConcurrentHashMap<String, List<Chapter>>()
+            val previewDrops = java.util.Collections.synchronizedList(mutableListOf<com.kurizu.kizuna.data.UpdatedTitleSummary>())
             val checkedCounter = java.util.concurrent.atomic.AtomicInteger(0)
-            val newChaptersCounter = java.util.concurrent.atomic.AtomicInteger(0)
+            val previewNewCounter = java.util.concurrent.atomic.AtomicInteger(0)
             val failureCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+            var finalDrops = emptyList<com.kurizu.kizuna.data.UpdatedTitleSummary>()
+            var finalNewCount = 0
+            val autoDownloadPairs = mutableListOf<Pair<String, String>>()
 
             try {
                 withContext(Dispatchers.IO) {
@@ -1088,27 +1137,29 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                                         _updateScanState.update { it.copy(currentTitle = manga.title) }
                                         val res = runCatching {
                                             kotlinx.coroutines.withTimeout(18_000L) {
-                                                scanSingleTitleLightweight(manga)
+                                                fetchIncomingChaptersLightweight(manga)
                                             }
                                         }
-                                        res.onSuccess { (updatedManga, addedCount, newestTitle) ->
-                                            if (updatedManga != null) {
-                                                changedMangas[manga.id] = updatedManga
-                                            }
-                                            if (addedCount > 0) {
-                                                newChaptersCounter.addAndGet(addedCount)
-                                                val newestKey = (updatedManga ?: manga).chapters
-                                                    .maxByOrNull { it.addedAt }
-                                                    ?.let { com.kurizu.kizuna.data.canonicalChapterKey(it) }
-                                                    ?: newestTitle
-                                                foundDrops += com.kurizu.kizuna.data.UpdatedTitleSummary(
-                                                    mangaId = manga.id,
-                                                    title = manga.title,
-                                                    isNovel = manga.isNovel,
-                                                    newCount = addedCount,
-                                                    latestChapterTitle = newestTitle,
-                                                    latestChapterKey = newestKey
-                                                )
+                                        res.onSuccess { incoming ->
+                                            if (!incoming.isNullOrEmpty()) {
+                                                incomingByManga[manga.id] = incoming
+                                                // Preview count for live progress UI; authoritative merge happens
+                                                // atomically inside repo.mergeScannedChapters() against live state.
+                                                val preview = com.kurizu.kizuna.data.mergeRemoteChaptersDetailed(manga.chapters, incoming)
+                                                if (preview.addedCount > 0) {
+                                                    previewNewCounter.addAndGet(preview.addedCount)
+                                                    val newest = preview.newestAddedChapter
+                                                    val newestTitle = newest?.title.orEmpty()
+                                                    val newestKey = newest?.let { com.kurizu.kizuna.data.canonicalChapterKey(it) } ?: newestTitle
+                                                    previewDrops += com.kurizu.kizuna.data.UpdatedTitleSummary(
+                                                        mangaId = manga.id,
+                                                        title = manga.title,
+                                                        isNovel = manga.isNovel,
+                                                        newCount = preview.addedCount,
+                                                        latestChapterTitle = newestTitle,
+                                                        latestChapterKey = newestKey
+                                                    )
+                                                }
                                             }
                                         }.onFailure { err ->
                                             if (err is kotlinx.coroutines.CancellationException) throw err
@@ -1118,10 +1169,10 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                                         _updateScanState.update { cur ->
                                             cur.copy(
                                                 checkedCount = done,
-                                                newChaptersFound = newChaptersCounter.get(),
-                                                updatedTitlesCount = foundDrops.size,
+                                                newChaptersFound = previewNewCounter.get(),
+                                                updatedTitlesCount = previewDrops.size,
                                                 failures = failureCounter.get(),
-                                                recentDrops = foundDrops.toList()
+                                                recentDrops = previewDrops.toList()
                                             )
                                         }
                                         kotlinx.coroutines.delay(100L)
@@ -1132,14 +1183,41 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             } finally {
-                if (changedMangas.isNotEmpty()) {
-                    repo.replaceMangas(changedMangas, markUpdated = true)
+                // Atomically merge scanned chapters into the LIVE library so reading progress,
+                // downloads, or category edits made during the scan are never overwritten.
+                val mergedByManga = if (incomingByManga.isNotEmpty()) {
+                    repo.mergeScannedChapters(incomingByManga, markUpdated = true)
                 } else {
                     repo.markLibraryUpdated()
+                    emptyMap()
                 }
+                val liveById = state.value.library.associateBy { it.id }
+                val authoritativeDrops = buildList {
+                    mergedByManga.forEach { (mId, merged) ->
+                        if (merged.addedCount <= 0) return@forEach
+                        val liveManga = liveById[mId] ?: return@forEach
+                        val newest = merged.newestAddedChapter
+                        val newestTitle = newest?.title.orEmpty()
+                        val newestKey = newest?.let { com.kurizu.kizuna.data.canonicalChapterKey(it) } ?: newestTitle
+                        add(
+                            com.kurizu.kizuna.data.UpdatedTitleSummary(
+                                mangaId = liveManga.id,
+                                title = liveManga.title,
+                                isNovel = liveManga.isNovel,
+                                newCount = merged.addedCount,
+                                latestChapterTitle = newestTitle,
+                                latestChapterKey = newestKey
+                            )
+                        )
+                        merged.addedChapters
+                            .filter { it.pages.isEmpty() }
+                            .forEach { ch -> autoDownloadPairs += (liveManga.id to ch.id) }
+                    }
+                }
+                finalDrops = authoritativeDrops
+                finalNewCount = authoritativeDrops.sumOf { it.newCount }
+
                 lastForegroundAutoScanAt = System.currentTimeMillis()
-                val dropsSnapshot = foundDrops.toList()
-                val totalNew = newChaptersCounter.get()
                 val failures = failureCounter.get()
 
                 _updateScanState.value = UpdateScanState(
@@ -1147,39 +1225,47 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     checkedCount = checkedCounter.get(),
                     totalCount = remotes.size,
                     currentTitle = "",
-                    newChaptersFound = totalNew,
-                    updatedTitlesCount = dropsSnapshot.size,
+                    newChaptersFound = finalNewCount,
+                    updatedTitlesCount = finalDrops.size,
                     failures = failures,
-                    recentDrops = dropsSnapshot,
+                    recentDrops = finalDrops,
                     lastScanAt = lastForegroundAutoScanAt
                 )
                 if (!silent) _refreshing.value = false
                 if (!silent && showOverlay) _busy.value = null
 
-                if (dropsSnapshot.isNotEmpty()) {
+                if (finalDrops.isNotEmpty()) {
                     if (!isViewingUpdates) {
-                        _unseenUpdatesCount.update { it + totalNew }
+                        _unseenUpdatesCount.update { it + finalNewCount }
                     }
                     // Never buzz/vibrate with a system notification when the user manually
                     // refreshed inside the app or is already viewing the Updates tab.
                     if (silent && !isViewingUpdates && state.value.settings.notifyChapterUpdates) {
-                        LibraryUpdateWorker.postUpdateNotification(getApplication(), dropsSnapshot)
+                        LibraryUpdateWorker.postUpdateNotification(getApplication(), finalDrops)
+                    }
+                    // Honor the "Auto-download new chapters" setting when new chapters drop.
+                    val latestSettings = state.value.settings
+                    if (latestSettings.autoDownloadNewChapters &&
+                        autoDownloadPairs.isNotEmpty() &&
+                        (!latestSettings.downloadOnlyOnWifi || isOnWifi())
+                    ) {
+                        val queued = enqueueDownloads(autoDownloadPairs)
+                        if (queued > 0) ensureDownloadWorker()
                     }
                 }
             }
 
-            val totalNew = newChaptersCounter.get()
             val failures = failureCounter.get()
             if (silent) {
-                if (totalNew > 0) {
-                    _message.emit("Live scan found $totalNew new chapter${if (totalNew == 1) "" else "s"} ♡")
+                if (finalNewCount > 0) {
+                    _message.emit("Live scan found $finalNewCount new chapter${if (finalNewCount == 1) "" else "s"} ♡")
                 }
                 return@launch
             }
             _message.emit(
                 when {
                     failures == remotes.size -> "Couldn't reach your online sources right now. Try again in a bit."
-                    totalNew > 0 -> "Found $totalNew new chapter${if (totalNew == 1) "" else "s"} across ${foundDrops.size} title${if (foundDrops.size == 1) "" else "s"} ♡"
+                    finalNewCount > 0 -> "Found $finalNewCount new chapter${if (finalNewCount == 1) "" else "s"} across ${finalDrops.size} title${if (finalDrops.size == 1) "" else "s"} ♡"
                     else -> "You're all caught up."
                 }
             )
@@ -1187,23 +1273,22 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Lightweight per-title scan used by the live update scanner:
-     * fetches chapters only (half the requests for extensions) and returns `(updatedMangaOrNull, addedCount, newestTitle)`
-     * without writing to disk until the whole batch completes.
+     * Lightweight per-title chapter fetch used by the live update scanner:
+     * returns the incoming remote chapters without mutating any stale `Manga` snapshot.
      */
-    private suspend fun scanSingleTitleLightweight(manga: Manga): Triple<Manga?, Int, String> {
+    private suspend fun fetchIncomingChaptersLightweight(manga: Manga): List<Chapter>? {
         return when {
             manga.source.startsWith("ext:") -> {
-                val remoteUrl = manga.remoteId?.takeIf { it.isNotBlank() } ?: return Triple(null, 0, "")
-                val sourceId = manga.source.removePrefix("ext:").toLongOrNull() ?: return Triple(null, 0, "")
-                val source = extensionManager.sourceById(sourceId) ?: return Triple(null, 0, "")
+                val remoteUrl = manga.remoteId?.takeIf { it.isNotBlank() } ?: return null
+                val sourceId = manga.source.removePrefix("ext:").toLongOrNull() ?: return null
+                val source = extensionManager.sourceById(sourceId) ?: return null
                 val smanga = eu.kanade.tachiyomi.source.model.SManga.create().apply {
                     url = remoteUrl
                     title = manga.title
                 }
                 val update = source.getMangaUpdate(smanga, emptyList(), false, true)
-                if (update.chapters.isEmpty()) return Triple(null, 0, "")
-                val incoming = update.chapters.map { sch ->
+                if (update.chapters.isEmpty()) return null
+                update.chapters.map { sch ->
                     Chapter(
                         id = "ext-${source.id}-${sch.url.hashCode().toUInt()}",
                         title = sch.name.ifBlank { "Chapter" },
@@ -1215,23 +1300,14 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                         scanlator = sch.scanlator.orEmpty()
                     )
                 }
-                val (finalChapters, addedCount) = com.kurizu.kizuna.data.mergeRemoteChapters(manga.chapters, incoming)
-                val newest = finalChapters.maxByOrNull { it.addedAt }?.title.orEmpty()
-                val updated = if (addedCount > 0 || finalChapters.size != manga.chapters.size) {
-                    manga.copy(
-                        chapters = finalChapters,
-                        latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: manga.latestAt
-                    )
-                } else null
-                Triple(updated, addedCount, newest)
             }
             manga.source.startsWith("novel:") -> {
-                val source = NovelSourceRegistry.byId(manga.source) ?: return Triple(null, 0, "")
-                val novelUrl = manga.remoteId ?: return Triple(null, 0, "")
+                val source = NovelSourceRegistry.byId(manga.source) ?: return null
+                val novelUrl = manga.remoteId ?: return null
                 val detail = source.fetchDetail(novelUrl)
-                if (detail.chapters.isEmpty()) return Triple(null, 0, "")
+                if (detail.chapters.isEmpty()) return null
                 val now = System.currentTimeMillis()
-                val incoming = detail.chapters.mapIndexed { idx, ch ->
+                detail.chapters.mapIndexed { idx, ch ->
                     Chapter(
                         id = "nov-${source.id}-${ch.url.hashCode().toUInt()}",
                         title = ch.title,
@@ -1242,21 +1318,12 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                         addedAt = now + idx
                     )
                 }
-                val (finalChapters, addedCount) = com.kurizu.kizuna.data.mergeRemoteChapters(manga.chapters, incoming)
-                val newest = finalChapters.maxByOrNull { it.addedAt }?.title.orEmpty()
-                val updated = if (addedCount > 0 || finalChapters.size != manga.chapters.size) {
-                    manga.copy(
-                        chapters = finalChapters,
-                        latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: manga.latestAt
-                    )
-                } else null
-                Triple(updated, addedCount, newest)
             }
             else -> {
-                val remoteId = manga.remoteId ?: return Triple(null, 0, "")
+                val remoteId = manga.remoteId ?: return null
                 val remoteChapters = api.chapters(remoteId)
-                if (remoteChapters.isEmpty()) return Triple(null, 0, "")
-                val incoming = remoteChapters.map { rc ->
+                if (remoteChapters.isEmpty()) return null
+                remoteChapters.map { rc ->
                     Chapter(
                         id = "mdx-${rc.id}",
                         title = rc.title.ifBlank { "Chapter ${rc.number}" },
@@ -1266,15 +1333,6 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                         addedAt = parseDate(rc.publishedAt)
                     )
                 }
-                val (finalChapters, addedCount) = com.kurizu.kizuna.data.mergeRemoteChapters(manga.chapters, incoming)
-                val newest = finalChapters.maxByOrNull { it.addedAt }?.title.orEmpty()
-                val updated = if (addedCount > 0 || finalChapters.size != manga.chapters.size) {
-                    manga.copy(
-                        chapters = finalChapters,
-                        latestAt = finalChapters.maxOfOrNull { it.addedAt } ?: manga.latestAt
-                    )
-                } else null
-                Triple(updated, addedCount, newest)
             }
         }
     }
@@ -1385,6 +1443,43 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun downloadAllNewUpdates() {
+        val pairs = buildList {
+            state.value.library.forEach { manga ->
+                val isOnline = (manga.source == "mangadex" && !manga.remoteId.isNullOrBlank()) ||
+                    manga.source.startsWith("ext:") ||
+                    (manga.source.startsWith("novel:") && !manga.remoteId.isNullOrBlank())
+                if (!isOnline) return@forEach
+                val target = manga.readingOrderChapters.firstOrNull { ch ->
+                    !ch.read && ch.pages.isEmpty() && (manga.source.startsWith("ext:") || ch.remoteId != null)
+                } ?: return@forEach
+                add(manga.id to target.id)
+            }
+        }
+        if (pairs.isEmpty()) {
+            _message.tryEmit("All next unread chapters are already saved offline.")
+            return
+        }
+        if (state.value.settings.downloadOnlyOnWifi && !isOnWifi()) {
+            _message.tryEmit("Wi-Fi only downloads enabled — connect to Wi-Fi or turn it off in Settings.")
+            return
+        }
+        val added = enqueueDownloads(pairs)
+        if (added > 0) {
+            _message.tryEmit("Queued $added unread chapter${if (added == 1) "" else "s"} for download.")
+            ensureDownloadWorker()
+        } else {
+            _message.tryEmit("Those chapters are already queued.")
+        }
+    }
+
+    fun togglePauseDownloads() {
+        val next = !_downloadsPaused.value
+        _downloadsPaused.value = next
+        _downloads.update { it?.copy(paused = next) }
+        _message.tryEmit(if (next) "Downloads paused." else "Downloads resumed.")
+    }
+
     fun cancelChapterDownload(chapterId: String) {
         val wasActive: Boolean
         synchronized(downloadLock) {
@@ -1394,7 +1489,10 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             }
             wasActive = _downloads.value?.currentChapterId == chapterId
             val current = _downloads.value
-            if (current != null && !wasActive) {
+            if (wasActive) {
+                cancelledActiveChapterId = chapterId
+                downloadBatchTotal = (downloadBatchTotal - 1).coerceAtLeast(downloadBatchCompleted)
+            } else if (current != null) {
                 _downloads.value = current.copy(
                     totalChapters = downloadBatchTotal,
                     queuedItems = downloadQueue.toList()
@@ -1412,10 +1510,12 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelAllDownloads() {
+        _downloadsPaused.value = false
         synchronized(downloadLock) {
             downloadQueue.clear()
             downloadBatchCompleted = 0
             downloadBatchTotal = 0
+            cancelledActiveChapterId = _downloads.value?.currentChapterId
         }
         activeDownloadCalls.forEach { runCatching { it.cancel() } }
         activeDownloadCalls.clear()
@@ -1522,6 +1622,10 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             var failedCount = 0
             try {
                 while (true) {
+                    while (_downloadsPaused.value) {
+                        _downloads.update { it?.copy(paused = true) }
+                        kotlinx.coroutines.delay(250L)
+                    }
                     val next = synchronized(downloadLock) {
                         if (downloadQueue.isEmpty()) null else downloadQueue.removeAt(0)
                     } ?: break
@@ -1533,6 +1637,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                         continue
                     }
                     synchronized(downloadLock) {
+                        if (cancelledActiveChapterId == chapterId) cancelledActiveChapterId = null
                         _downloads.value = DownloadProgress(
                             mangaId = manga.id,
                             mangaTitle = manga.title,
@@ -1542,7 +1647,8 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                             totalChapters = downloadBatchTotal.coerceAtLeast(downloadBatchCompleted + 1),
                             currentPage = 0,
                             totalPages = chapter.pageCountHint,
-                            queuedItems = downloadQueue.toList()
+                            queuedItems = downloadQueue.toList(),
+                            paused = _downloadsPaused.value
                         )
                     }
                     var chapterOk = false
@@ -1552,9 +1658,14 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     activeChapterJob = job
                     job.join()
                     activeChapterJob = null
-                    if (chapterOk) savedCount++ else if (!job.isCancelled) failedCount++
-                    synchronized(downloadLock) {
-                        downloadBatchCompleted++
+                    val wasExplicitCancel = cancelledActiveChapterId == chapterId || job.isCancelled
+                    if (cancelledActiveChapterId == chapterId) cancelledActiveChapterId = null
+                    if (chapterOk) {
+                        savedCount++
+                        synchronized(downloadLock) { downloadBatchCompleted++ }
+                    } else if (!wasExplicitCancel) {
+                        failedCount++
+                        synchronized(downloadLock) { downloadBatchCompleted++ }
                     }
                 }
                 if (savedCount > 0) {
@@ -1565,11 +1676,13 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     _message.emit("Download failed. Try again in a bit.")
                 }
             } finally {
+                _downloadsPaused.value = false
                 synchronized(downloadLock) {
                     if (downloadQueue.isEmpty()) {
                         downloadBatchCompleted = 0
                         downloadBatchTotal = 0
                     }
+                    cancelledActiveChapterId = null
                 }
                 activeDownloadCalls.forEach { runCatching { it.cancel() } }
                 activeDownloadCalls.clear()
@@ -1602,9 +1715,26 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 val paragraphs = withContext(Dispatchers.IO) { source.fetchChapterText(chUrl) }
                 if (paragraphs.isEmpty()) return false
                 dir.mkdirs()
+                val imgRegex = Regex("""\[\[IMG:(https?://[^\]]+)\]\]""")
+                val imgDir = File(dir, "images")
+                var imgCounter = 0
+                val rewritten = withContext(Dispatchers.IO) {
+                    paragraphs.map { para ->
+                        imgRegex.replace(para) { match ->
+                            val remoteImg = match.groupValues[1].trim()
+                            imgCounter++
+                            val ext = remoteImg.substringAfterLast('.').substringBefore('?').lowercase(Locale.US)
+                                .takeIf { it in setOf("jpg", "jpeg", "png", "webp", "gif") } ?: "jpg"
+                            val imgFile = File(imgDir, "img_%04d.%s".format(Locale.US, imgCounter, ext))
+                            val ok = (imgFile.exists() && isImageFile(imgFile)) ||
+                                downloadPageWithRetry(null, remoteImg, imgFile, trackCancel = true)
+                            if (ok) "[[IMG:${imgFile.absolutePath}]]" else match.value
+                        }
+                    }
+                }
                 val dest = File(dir, "chapter.txt")
                 withContext(Dispatchers.IO) {
-                    dest.writeText(paragraphs.joinToString("\n\n"), Charsets.UTF_8)
+                    dest.writeText(rewritten.joinToString("\n\n"), Charsets.UTF_8)
                 }
                 updateDownloadPageProgress(chapterId, 1, 1)
                 listOf(dest.absolutePath)
@@ -1679,10 +1809,22 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                                     val rawExt = url.substringAfterLast('.').substringBefore('?').lowercase(Locale.US)
                                     val ext = if (rawExt in setOf("jpg", "jpeg", "png", "webp", "gif")) rawExt else "jpg"
                                     val dest = File(dir, "page_%04d.%s".format(Locale.US, index + 1, ext))
-                                    val ok = api.downloadPage(url, dest) || run {
-                                        if (dest.exists()) dest.delete()
-                                        api.downloadPage(url, dest)
-                                    }
+                                    val ok = (dest.exists() && isImageFile(dest)) ||
+                                        api.downloadPage(
+                                            url = url,
+                                            dest = dest,
+                                            onCallCreated = { activeDownloadCalls.add(it) },
+                                            onCallFinished = { activeDownloadCalls.remove(it) }
+                                        ) || run {
+                                            if (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive == false) return@run false
+                                            if (dest.exists()) dest.delete()
+                                            api.downloadPage(
+                                                url = url,
+                                                dest = dest,
+                                                onCallCreated = { activeDownloadCalls.add(it) },
+                                                onCallFinished = { activeDownloadCalls.remove(it) }
+                                            )
+                                        }
                                     if (ok) {
                                         updateDownloadPageProgress(chapterId, doneCounter.incrementAndGet(), urls.size)
                                         dest.absolutePath
@@ -1975,6 +2117,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         val client = source?.client ?: plainClient
         val call = client.newCall(request)
         if (trackCancel) activeDownloadCalls.add(call)
+        val temp = File(dest.parentFile, dest.name + ".part")
         try {
             call.execute().use { response ->
                 if (!response.isSuccessful) {
@@ -1983,7 +2126,6 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val stream = response.body?.byteStream() ?: return@runCatching false
                 dest.parentFile?.mkdirs()
-                val temp = File(dest.parentFile, dest.name + ".part")
                 stream.use { input -> temp.outputStream().use { input.copyTo(it, bufferSize = 65_536) } }
                 if (!isImageFile(temp)) {
                     if (trackCancel) android.util.Log.w("KizunaExt", "downloadPage non-image body (${temp.length()} bytes) for $url")
@@ -1999,6 +2141,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             }
         } finally {
             if (trackCancel) activeDownloadCalls.remove(call)
+            if (temp.exists()) runCatching { temp.delete() }
         }
     }.getOrDefault(false)
 

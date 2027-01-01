@@ -506,6 +506,48 @@ class KizunaRepository(private val context: Context) {
     }
 
     /**
+     * Atomically merges freshly scanned chapter lists into the LIVE library state inside the
+     * repository lock so reading progress, downloads, categories, or status edits made during a
+     * long update scan are never overwritten by a stale pre-scan snapshot.
+     */
+    suspend fun mergeScannedChapters(
+        incomingByMangaId: Map<String, List<Chapter>>,
+        markUpdated: Boolean = false
+    ): Map<String, MergeChaptersResult> {
+        if (incomingByMangaId.isEmpty() && !markUpdated) return emptyMap()
+        val results = LinkedHashMap<String, MergeChaptersResult>()
+        update { current ->
+            var anyLibraryChange = false
+            val nextLib = if (incomingByMangaId.isEmpty()) current.library else {
+                current.library.map { liveManga ->
+                    val incoming = incomingByMangaId[liveManga.id]
+                    if (incoming.isNullOrEmpty()) {
+                        liveManga
+                    } else {
+                        val merged = mergeRemoteChaptersDetailed(liveManga.chapters, incoming)
+                        results[liveManga.id] = merged
+                        if (merged.addedCount > 0 || merged.chapters.size != liveManga.chapters.size || merged.chapters != liveManga.chapters) {
+                            anyLibraryChange = true
+                            liveManga.copy(
+                                chapters = merged.chapters,
+                                latestAt = merged.chapters.maxOfOrNull { it.addedAt } ?: liveManga.latestAt
+                            )
+                        } else {
+                            liveManga
+                        }
+                    }
+                }
+            }
+            if (!anyLibraryChange && !markUpdated) current
+            else current.copy(
+                library = nextLib,
+                lastLibraryUpdateAt = if (markUpdated) System.currentTimeMillis() else current.lastLibraryUpdateAt
+            )
+        }
+        return results
+    }
+
+    /**
      * Applies a batch of updated manga/novels in a single state transition & single disk write.
      */
     suspend fun replaceMangas(updates: Map<String, Manga>, markUpdated: Boolean = false) {
@@ -765,6 +807,8 @@ class KizunaRepository(private val context: Context) {
         val dirs = listOf(
             File(context.cacheDir, "extensions"),
             File(context.cacheDir, "kizuna-pages"),
+            File(context.cacheDir, "kizuna-novels"),
+            File(context.cacheDir, "image_cache"),
             File(context.filesDir, "library/.cache")
         )
         var freed = 0L
@@ -774,6 +818,7 @@ class KizunaRepository(private val context: Context) {
                 dir.deleteRecursively()
             }
         }
+        runCatching { coil.Coil.imageLoader(context).memoryCache?.clear() }
         freed
     }
 

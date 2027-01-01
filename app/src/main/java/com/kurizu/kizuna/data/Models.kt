@@ -288,15 +288,37 @@ fun deduplicateChapters(chapters: List<Chapter>): List<Chapter> {
     }
 }
 
+data class MergeChaptersResult(
+    val chapters: List<Chapter>,
+    val addedChapters: List<Chapter>
+) {
+    val addedCount: Int get() = addedChapters.size
+
+    /**
+     * Picks the highest-numbered newly added chapter (or latest by timestamp if unnumbered)
+     * so notifications & Updates always report the actual latest dropped chapter.
+     */
+    val newestAddedChapter: Chapter?
+        get() = addedChapters.maxWithOrNull(
+            compareBy<Chapter> {
+                it.number.toDoubleOrNull()
+                    ?: extractChapterNumber(it.title)?.toDoubleOrNull()
+                    ?: Double.NEGATIVE_INFINITY
+            }.thenBy { it.addedAt }
+        )
+}
+
 /**
  * Merges freshly fetched remote chapters into existing chapters without duplicating
  * downloaded or read chapters when a source changes URLs or scanlators.
- * Returns Pair(mergedChapters, newlyAddedCount).
+ * Ensures genuinely newly discovered chapters always get an `addedAt` strictly newer
+ * than pre-existing chapters even when sources emit missing (`0`) or midnight dates.
  */
-fun mergeRemoteChapters(
+fun mergeRemoteChaptersDetailed(
     existing: List<Chapter>,
-    incoming: List<Chapter>
-): Pair<List<Chapter>, Int> {
+    incoming: List<Chapter>,
+    now: Long = System.currentTimeMillis()
+): MergeChaptersResult {
     val cleanExisting = deduplicateChapters(existing)
     // Deduplicate incoming first so sources returning multiple scanlations for the same
     // chapter number (e.g. MangaDex, Comick) never inflate addedCount on every refresh.
@@ -307,8 +329,12 @@ fun mergeRemoteChapters(
         normalizeRemoteKey(ch.remoteId)?.let { byRemote.putIfAbsent(it, ch) }
         byCanonical.putIfAbsent(canonicalChapterKey(ch), ch)
     }
+    val existingMaxAddedAt = cleanExisting.maxOfOrNull { it.addedAt } ?: 0L
+    val freshBaseTs = if (cleanExisting.isNotEmpty()) maxOf(now, existingMaxAddedAt + 1L) else now
+    var newSeq = 0L
+
     val consumedIds = HashSet<String>()
-    var addedCount = 0
+    val added = mutableListOf<Chapter>()
     val merged = cleanIncoming.map { fresh ->
         val rKey = normalizeRemoteKey(fresh.remoteId)
         val cKey = canonicalChapterKey(fresh)
@@ -325,11 +351,29 @@ fun mergeRemoteChapters(
             )
         } else {
             val alreadyExisted = (rKey != null && rKey in byRemote) || cKey in byCanonical
-            if (!alreadyExisted) addedCount++
-            fresh
+            val stamped = if (!alreadyExisted && cleanExisting.isNotEmpty() && fresh.addedAt <= existingMaxAddedAt) {
+                fresh.copy(addedAt = freshBaseTs + (newSeq++))
+            } else {
+                fresh
+            }
+            if (!alreadyExisted) added += stamped
+            stamped
         }
     }
     val kept = cleanExisting.filter { it.id !in consumedIds && (it.pages.isNotEmpty() || it.read || it.lastReadAt > 0L) }
     val finalList = deduplicateChapters(merged + kept)
-    return finalList to addedCount
+    return MergeChaptersResult(chapters = finalList, addedChapters = added)
+}
+
+/**
+ * Merges freshly fetched remote chapters into existing chapters without duplicating
+ * downloaded or read chapters when a source changes URLs or scanlators.
+ * Returns Pair(mergedChapters, newlyAddedCount).
+ */
+fun mergeRemoteChapters(
+    existing: List<Chapter>,
+    incoming: List<Chapter>
+): Pair<List<Chapter>, Int> {
+    val result = mergeRemoteChaptersDetailed(existing, incoming)
+    return result.chapters to result.addedCount
 }

@@ -243,19 +243,62 @@ class MangaDexApi {
         }
     }
 
-    fun downloadPage(url: String, dest: File): Boolean = runCatching {
+    fun downloadPage(
+        url: String,
+        dest: File,
+        onCallCreated: (okhttp3.Call) -> Unit = {},
+        onCallFinished: (okhttp3.Call) -> Unit = {}
+    ): Boolean = runCatching {
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", USER_AGENT)
             .build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return@runCatching false
-            val body = response.body ?: return@runCatching false
-            dest.parentFile?.mkdirs()
-            dest.outputStream().use { out -> body.byteStream().copyTo(out) }
-            dest.length() > 0
+        val call = client.newCall(request)
+        onCallCreated(call)
+        val temp = File(dest.parentFile, dest.name + ".part")
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) return@runCatching false
+                val body = response.body ?: return@runCatching false
+                dest.parentFile?.mkdirs()
+                body.byteStream().use { input ->
+                    temp.outputStream().use { out -> input.copyTo(out, bufferSize = 65_536) }
+                }
+                if (!isValidImageFile(temp)) {
+                    temp.delete()
+                    return@runCatching false
+                }
+                if (dest.exists()) dest.delete()
+                if (!temp.renameTo(dest)) {
+                    temp.copyTo(dest, overwrite = true)
+                    temp.delete()
+                }
+                dest.exists() && dest.length() >= 12L
+            }
+        } finally {
+            onCallFinished(call)
+            if (temp.exists()) runCatching { temp.delete() }
         }
     }.getOrDefault(false)
+
+    private fun isValidImageFile(file: File): Boolean {
+        if (!file.isFile || file.length() < 12L) return false
+        val head = ByteArray(12)
+        val read = runCatching { file.inputStream().use { it.read(head) } }.getOrDefault(0)
+        if (read < 4) return false
+        fun at(index: Int, vararg bytes: Int): Boolean =
+            read > index + bytes.lastIndex &&
+                bytes.indices.all { (head[index + it].toInt() and 0xFF) == bytes[it] }
+        return when {
+            at(0, 0xFF, 0xD8, 0xFF) -> true
+            at(0, 0x89, 0x50, 0x4E, 0x47) -> true
+            at(0, 0x47, 0x49, 0x46, 0x38) -> true
+            at(0, 0x42, 0x4D) -> true
+            at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50) -> true
+            at(4, 0x66, 0x74, 0x79, 0x70) -> true
+            else -> false
+        }
+    }
 
     private fun parseMangaList(json: JSONObject): List<RemoteManga> {
         val data = json.optJSONArray("data") ?: return emptyList()

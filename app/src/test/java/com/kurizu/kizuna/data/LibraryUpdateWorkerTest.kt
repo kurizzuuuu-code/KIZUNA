@@ -102,4 +102,50 @@ class LibraryUpdateWorkerTest {
         assertEquals(0, addedCount)
         assertEquals(1, merged.size)
     }
+
+    @Test
+    fun mergeRemoteChaptersDetailedStampsNewChaptersWithMidnightDatesAsNewest() {
+        val existing = listOf(
+            Chapter(id = "c50", title = "Chapter 50", number = "50", remoteId = "/ch-50", addedAt = 1_700_000_500_000L)
+        )
+        // Site returns midnight/older timestamp for brand-new chapters 51 & 52
+        val incoming = listOf(
+            Chapter(id = "c52", title = "Chapter 52", number = "52", remoteId = "/ch-52", addedAt = 1_700_000_000_000L),
+            Chapter(id = "c51", title = "Chapter 51", number = "51", remoteId = "/ch-51", addedAt = 1_700_000_000_000L),
+            Chapter(id = "c50", title = "Chapter 50", number = "50", remoteId = "/ch-50", addedAt = 1_699_900_000_000L)
+        )
+
+        val result = mergeRemoteChaptersDetailed(existing, incoming, now = 1_700_001_000_000L)
+        assertEquals(2, result.addedCount)
+        assertEquals("Chapter 52", result.newestAddedChapter?.title)
+        val ch50 = result.chapters.first { it.number == "50" }
+        val ch52 = result.chapters.first { it.number == "52" }
+        assertTrue("New chapter addedAt must exceed existing max", ch52.addedAt > ch50.addedAt)
+    }
+
+    @Test
+    fun mergeRemoteChaptersPreservesOfflinePagesAndReadStateDuringConcurrentScan() {
+        val liveExisting = listOf(
+            Chapter(
+                id = "c1",
+                title = "Chapter 1",
+                number = "1",
+                remoteId = "/ch-1",
+                pages = listOf("/offline/p1.jpg", "/offline/p2.jpg"),
+                read = true,
+                lastPage = 1
+            )
+        )
+        val incoming = listOf(
+            Chapter(id = "c1-fresh", title = "Chapter 1", number = "1", remoteId = "/ch-1"),
+            Chapter(id = "c2-fresh", title = "Chapter 2", number = "2", remoteId = "/ch-2")
+        )
+
+        val result = mergeRemoteChaptersDetailed(liveExisting, incoming)
+        assertEquals(1, result.addedCount)
+        val ch1 = result.chapters.first { it.number == "1" }
+        assertEquals(listOf("/offline/p1.jpg", "/offline/p2.jpg"), ch1.pages)
+        assertTrue(ch1.read)
+        assertEquals(1, ch1.lastPage)
+    }
 }

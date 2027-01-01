@@ -972,10 +972,26 @@ fun DetailScreen(
                             }
                         }
                 ) {
+                    val lightboxRequest = remember(item.src) {
+                        val data: Any = when {
+                            item.src.startsWith("asset:") -> "file:///android_asset/" + item.src.removePrefix("asset:")
+                            item.src.startsWith("http") -> item.src
+                            item.src.isBlank() -> ""
+                            else -> java.io.File(item.src)
+                        }
+                        coil.request.ImageRequest.Builder(ctx)
+                            .data(data)
+                            .size(coil.size.Size(coil.size.Dimension(3072), coil.size.Dimension(4096)))
+                            .scale(coil.size.Scale.FIT)
+                            .allowHardware(true)
+                            .crossfade(false)
+                            .build()
+                    }
                     AsyncImage(
-                        model = imageModel(ctx, item.src),
+                        model = lightboxRequest,
                         contentDescription = item.chapterTitle,
                         contentScale = ContentScale.Fit,
+                        filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer(

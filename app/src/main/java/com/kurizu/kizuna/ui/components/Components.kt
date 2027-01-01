@@ -80,6 +80,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -608,16 +609,23 @@ fun CoverArt(
             )
         }
     } else {
-        val coverModel = remember(src, attempt) {
+        val coilScale = if (contentScale == ContentScale.Crop) {
+            coil.size.Scale.FILL
+        } else {
+            coil.size.Scale.FIT
+        }
+        val coverModel = remember(src, attempt, coilScale) {
             when {
                 src.startsWith("asset:") -> ImageRequest.Builder(context)
                     .data("file:///android_asset/" + src.removePrefix("asset:"))
-                    .size(480, 720)
+                    .size(640, 960)
+                    .scale(coilScale)
                     .precision(coil.size.Precision.INEXACT)
                     .build()
                 src.startsWith("http") -> ImageRequest.Builder(context)
                     .data(src)
-                    .size(480, 720)
+                    .size(640, 960)
+                    .scale(coilScale)
                     .precision(coil.size.Precision.INEXACT)
                     .crossfade(160)
                     .apply {
@@ -629,7 +637,8 @@ fun CoverArt(
                     .build()
                 else -> ImageRequest.Builder(context)
                     .data(File(src))
-                    .size(480, 720)
+                    .size(640, 960)
+                    .scale(coilScale)
                     .precision(coil.size.Precision.INEXACT)
                     .build()
             }
@@ -638,6 +647,7 @@ fun CoverArt(
             model = coverModel,
             contentDescription = contentDescription,
             contentScale = contentScale,
+            filterQuality = FilterQuality.Medium,
             placeholder = ColorPainter(InkSoft),
             error = ColorPainter(InkSoft),
             onError = {
