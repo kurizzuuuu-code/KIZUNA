@@ -40,6 +40,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bookmark
@@ -47,10 +50,13 @@ import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewCarousel
 import androidx.compose.material3.CircularProgressIndicator
@@ -313,6 +319,8 @@ fun ReaderScreen(
                     onToggleGapless = {
                         vm.updateSettings { it.copy(webtoonGapless = !it.webtoonGapless) }
                     },
+                    onUpdateSettings = { transform -> vm.updateSettings(transform) },
+                    onShowMessage = { msg -> vm.showToast(msg) },
                     onRecordReadingSeconds = { secs -> vm.recordReadingSeconds(secs) }
                 )
             }
@@ -353,6 +361,8 @@ private fun ReaderBody(
     onToggleDirection: () -> Unit,
     onAutoScrollSpeed: (Float) -> Unit = {},
     onToggleGapless: () -> Unit = {},
+    onUpdateSettings: ((Settings) -> Settings) -> Unit = {},
+    onShowMessage: (String) -> Unit = {},
     onRecordReadingSeconds: (Long) -> Unit = {}
 ) {
     val readingChapters = remember(manga.chapters) { manga.readingOrderChapters }
@@ -430,9 +440,12 @@ private fun ReaderBody(
     val pagerState = rememberPagerState(initialPage = initialPagerSlot) { pagerTotalCount }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = startPage)
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val focusRequester = remember { FocusRequester() }
     var chrome by remember { mutableStateOf(true) }
     var showChapterPicker by remember { mutableStateOf(false) }
+    var showQuickSettings by remember { mutableStateOf(false) }
+    var pageActionTarget by remember { mutableStateOf<Triple<String, Int, String>?>(null) } // (chapterId, pageIdx, imageSrc)
     var verticalScale by remember { mutableFloatStateOf(1f) }
     var verticalOffsetX by remember { mutableFloatStateOf(0f) }
 
@@ -778,6 +791,10 @@ private fun ReaderBody(
                                         } else {
                                             chrome = !chrome
                                         }
+                                    },
+                                    onLongPress = {
+                                        autoScrollRunning = false
+                                        pageActionTarget = Triple(item.chapter.id, item.pageIndex, item.src.ifBlank { item.fallbackSrc })
                                     }
                                 )
                             }
@@ -870,7 +887,10 @@ private fun ReaderBody(
                                         if (settings.readingDirection == "rtl") nextPage() else previousPage()
                                     },
                                     onTapRight = { chrome = !chrome },
-                                    onTapCenter = { chrome = !chrome }
+                                    onTapCenter = { chrome = !chrome },
+                                    onLongPress = {
+                                        pageActionTarget = Triple(activeChapter.id, leftIdx, firstChapterPages[leftIdx])
+                                    }
                                 )
                             }
                             Box(Modifier.weight(1f).fillMaxSize()) {
@@ -886,7 +906,10 @@ private fun ReaderBody(
                                     onTapRight = {
                                         if (settings.readingDirection == "rtl") previousPage() else nextPage()
                                     },
-                                    onTapCenter = { chrome = !chrome }
+                                    onTapCenter = { chrome = !chrome },
+                                    onLongPress = {
+                                        pageActionTarget = Triple(activeChapter.id, rightIdx, firstChapterPages[rightIdx])
+                                    }
                                 )
                             }
                         }
@@ -905,7 +928,10 @@ private fun ReaderBody(
                             onTapRight = {
                                 if (settings.readingDirection == "rtl") previousPage() else nextPage()
                             },
-                            onTapCenter = { chrome = !chrome }
+                            onTapCenter = { chrome = !chrome },
+                            onLongPress = {
+                                pageActionTarget = Triple(activeChapter.id, firstIdx, firstChapterPages[firstIdx])
+                            }
                         )
                     }
                 }
@@ -989,6 +1015,13 @@ private fun ReaderBody(
                     contentDescription = "Chapters",
                     accent = Mist,
                     onClick = { showChapterPicker = true }
+                )
+                Spacer(Modifier.width(6.dp))
+                IconButtonPixel(
+                    icon = Icons.Default.Tune,
+                    contentDescription = "Quick reader settings",
+                    accent = if (showQuickSettings) LocalAccent.current else Mist,
+                    onClick = { showQuickSettings = true }
                 )
                 Spacer(Modifier.width(6.dp))
                 IconButtonPixel(
@@ -1273,6 +1306,225 @@ private fun ReaderBody(
             }
         }
     }
+
+    if (showQuickSettings) {
+        ReaderQuickSettingsDialog(
+            settings = settings,
+            onUpdateSettings = onUpdateSettings,
+            onDismiss = { showQuickSettings = false }
+        )
+    }
+
+    pageActionTarget?.let { (targetChId, targetPageIdx, targetImgSrc) ->
+        val palette = LocalKizunaPalette.current
+        val isPageBookmarked = bookmarks.any {
+            it.mangaId == manga.id && it.chapterId == targetChId && it.page == targetPageIdx
+        }
+        Dialog(
+            onDismissRequest = { pageActionTarget = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(22.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                WindowCard(
+                    title = "page.${targetPageIdx + 1}",
+                    badge = "actions",
+                    modifier = Modifier
+                        .widthIn(max = 360.dp)
+                        .fillMaxWidth()
+                ) {
+                    Text(
+                        "${manga.title} · ${activeChapter.title}",
+                        fontFamily = QuicksandFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        color = palette.cardText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    PixelButton(
+                        text = "save page to gallery",
+                        icon = Icons.Default.Download,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        val hint = "${manga.title}_p${targetPageIdx + 1}"
+                        pageActionTarget = null
+                        scope.launch {
+                            com.kurizu.kizuna.data.PageExportHelper
+                                .savePageToGallery(context, targetImgSrc, hint)
+                                .onSuccess { path -> onShowMessage("Saved to $path ♡") }
+                                .onFailure { err -> onShowMessage(err.message ?: "Couldn't save page.") }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    PixelButton(
+                        text = "share page",
+                        icon = Icons.Default.Share,
+                        accent = Mist,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        val hint = "${manga.title}_p${targetPageIdx + 1}"
+                        pageActionTarget = null
+                        scope.launch {
+                            com.kurizu.kizuna.data.PageExportHelper
+                                .sharePageImage(context, targetImgSrc, hint)
+                                .onFailure { err -> onShowMessage(err.message ?: "Couldn't share page.") }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    PixelButton(
+                        text = if (isPageBookmarked) "remove bookmark" else "bookmark page",
+                        icon = if (isPageBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                        accent = if (isPageBookmarked) PinkHot else Mist,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        onToggleBookmark(targetChId, targetPageIdx)
+                        pageActionTarget = null
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    PixelButton(
+                        text = "cancel",
+                        accent = Lilac,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { pageActionTarget = null }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderQuickSettingsDialog(
+    settings: Settings,
+    onUpdateSettings: ((Settings) -> Settings) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalKizunaPalette.current
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            WindowCard(
+                title = "reader.tune",
+                badge = "live",
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+            ) {
+                Column(
+                    Modifier
+                        .heightIn(max = 520.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("mode & direction", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        KizunaChip(text = "vertical", selected = settings.readerMode == "vertical") {
+                            onUpdateSettings { it.copy(readerMode = "vertical") }
+                        }
+                        KizunaChip(text = "paged", selected = settings.readerMode != "vertical") {
+                            onUpdateSettings { it.copy(readerMode = "paged") }
+                        }
+                        KizunaChip(text = "ltr →", selected = settings.readingDirection == "ltr") {
+                            onUpdateSettings { it.copy(readingDirection = "ltr") }
+                        }
+                        KizunaChip(text = "← rtl", selected = settings.readingDirection == "rtl") {
+                            onUpdateSettings { it.copy(readingDirection = "rtl") }
+                        }
+                    }
+
+                    Text("color filter", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("none", "warm", "sepia", "grayscale", "invert").forEach { mode ->
+                            KizunaChip(text = mode, selected = settings.readerColorFilter == mode) {
+                                onUpdateSettings { it.copy(readerColorFilter = mode) }
+                            }
+                        }
+                    }
+
+                    Column {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("brightness", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                            Text("${(settings.readerBrightness * 100).roundToInt()}%", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardText)
+                        }
+                        Slider(
+                            value = settings.readerBrightness.coerceIn(0.25f, 1f),
+                            onValueChange = { v -> onUpdateSettings { it.copy(readerBrightness = v.coerceIn(0.25f, 1f)) } },
+                            valueRange = 0.25f..1f,
+                            colors = SliderDefaults.colors(thumbColor = PinkHot, activeTrackColor = LocalAccent.current)
+                        )
+                    }
+
+                    Column {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("warm night tint", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                            Text("${(settings.readerWarmTint * 100).roundToInt()}%", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardText)
+                        }
+                        Slider(
+                            value = settings.readerWarmTint.coerceIn(0f, 0.7f),
+                            onValueChange = { v -> onUpdateSettings { it.copy(readerWarmTint = v.coerceIn(0f, 0.7f)) } },
+                            valueRange = 0f..0.7f,
+                            colors = SliderDefaults.colors(thumbColor = PinkHot, activeTrackColor = LocalAccent.current)
+                        )
+                    }
+
+                    Text("quick toggles", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        KizunaChip(text = "crop borders", selected = settings.readerCropBorders) {
+                            onUpdateSettings { it.copy(readerCropBorders = !it.readerCropBorders) }
+                        }
+                        KizunaChip(text = "gapless", selected = settings.webtoonGapless) {
+                            onUpdateSettings { it.copy(webtoonGapless = !it.webtoonGapless) }
+                        }
+                        KizunaChip(text = "2-page spread", selected = settings.readerDoublePage) {
+                            onUpdateSettings { it.copy(readerDoublePage = !it.readerDoublePage) }
+                        }
+                        KizunaChip(text = "fullscreen", selected = settings.readerFullscreen) {
+                            onUpdateSettings { it.copy(readerFullscreen = !it.readerFullscreen) }
+                        }
+                        KizunaChip(text = "keep awake", selected = settings.keepScreenOn) {
+                            onUpdateSettings { it.copy(keepScreenOn = !it.keepScreenOn) }
+                        }
+                    }
+
+                    Text(
+                        "Tip: long-press any page to save to gallery, share, or bookmark.",
+                        fontFamily = QuicksandFamily,
+                        fontSize = 11.sp,
+                        color = palette.cardTextSoft
+                    )
+
+                    PixelButton("done", modifier = Modifier.fillMaxWidth(), onClick = onDismiss)
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -1286,7 +1538,8 @@ private fun ZoomablePage(
     tapZones: Boolean,
     onTapLeft: () -> Unit,
     onTapRight: () -> Unit,
-    onTapCenter: () -> Unit
+    onTapCenter: () -> Unit,
+    onLongPress: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var scale by remember(fallbackSrc) { mutableFloatStateOf(1f) }
@@ -1348,7 +1601,8 @@ private fun ZoomablePage(
                         }
                     } else {
                         null
-                    }
+                    },
+                    onLongPress = { onLongPress() }
                 )
             },
         contentAlignment = Alignment.Center
@@ -1434,7 +1688,8 @@ private fun VerticalPage(
     contentScale: ContentScale,
     doubleTapZoom: Boolean = true,
     onDoubleTap: () -> Unit = {},
-    onTap: () -> Unit
+    onTap: () -> Unit,
+    onLongPress: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var attempt by remember(fallbackSrc) { mutableIntStateOf(0) }
@@ -1488,7 +1743,8 @@ private fun VerticalPage(
             .pointerInput(doubleTapZoom) {
                 detectTapGestures(
                     onTap = { onTap() },
-                    onDoubleTap = if (doubleTapZoom) { { onDoubleTap() } } else null
+                    onDoubleTap = if (doubleTapZoom) { { onDoubleTap() } } else null,
+                    onLongPress = { onLongPress() }
                 )
             },
         contentAlignment = Alignment.Center

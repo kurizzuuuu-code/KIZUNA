@@ -233,10 +233,10 @@ fun NovelReaderScreen(
     var ttsError by remember { mutableStateOf<String?>(null) }
     var showTtsTune by remember { mutableStateOf(false) }
     var showTranslateDialog by remember { mutableStateOf(false) }
-    var translatedByChapter by remember(manga.id, settings.novelTranslateSource, settings.novelTranslateMode) {
+    var translatedByChapter by remember(manga.id, settings.novelTranslateSource, settings.novelTranslateMode, manga.translationGlossary) {
         mutableStateOf<Map<String, Pair<String, List<String>>>>(emptyMap())
     }
-    var completedTranslationIds by remember(manga.id, settings.novelTranslateSource, settings.novelTranslateMode) {
+    var completedTranslationIds by remember(manga.id, settings.novelTranslateSource, settings.novelTranslateMode, manga.translationGlossary) {
         mutableStateOf<Set<String>>(emptySet())
     }
     var activeChapterId by remember(chapter.id) { mutableStateOf(chapter.id) }
@@ -252,6 +252,7 @@ fun NovelReaderScreen(
         settings.novelTranslateSource,
         settings.novelTranslateMode,
         settings.geminiApiKey,
+        manga.translationGlossary,
         translateRetryTick
     ) {
         if (!settings.novelTranslateEnabled) {
@@ -273,6 +274,7 @@ fun NovelReaderScreen(
                     mode = settings.novelTranslateMode,
                     geminiApiKey = settings.geminiApiKey,
                     geminiModel = settings.geminiModel,
+                    glossary = manga.translationGlossary,
                     onProgress = { _, _, status -> translateStatus = status },
                     onPartialResult = { partial ->
                         translatedByChapter = translatedByChapter + (loaded.chapter.id to partial)
@@ -300,6 +302,7 @@ fun NovelReaderScreen(
         settings.novelTranslateSource,
         settings.novelTranslateMode,
         settings.geminiApiKey,
+        manga.translationGlossary,
         translateRetryTick
     ) {
         if (!settings.novelTranslateEnabled || loadedChapters.isEmpty()) {
@@ -340,7 +343,8 @@ fun NovelReaderScreen(
                 chapterId = nextCh.id,
                 requestedLang = settings.novelTranslateSource,
                 mode = settings.novelTranslateMode,
-                hasGeminiKey = settings.geminiApiKey.isNotBlank()
+                hasGeminiKey = settings.geminiApiKey.isNotBlank(),
+                glossary = manga.translationGlossary
             )
             if (alreadyOnDisk) {
                 readyCount++
@@ -372,7 +376,8 @@ fun NovelReaderScreen(
                     requestedLang = settings.novelTranslateSource,
                     mode = settings.novelTranslateMode,
                     geminiApiKey = settings.geminiApiKey,
-                    geminiModel = settings.geminiModel
+                    geminiModel = settings.geminiModel,
+                    glossary = manga.translationGlossary
                 )
             }
             val pair = trResult.getOrElse { err ->
@@ -1768,6 +1773,7 @@ fun NovelReaderScreen(
             detectedLang = translatedByChapter[activeChapterId]?.first ?: translatedByChapter[chapter.id]?.first,
             statusMessage = translateStatus ?: prefetchStatus,
             errorMessage = translateError,
+            glossary = manga.translationGlossary,
             onToggleEnabled = { on ->
                 vm.updateSettings { it.copy(novelTranslateEnabled = on) }
                 if (on) translateRetryTick++
@@ -1782,6 +1788,13 @@ fun NovelReaderScreen(
             },
             onSaveGeminiKey = { key ->
                 vm.updateSettings { it.copy(geminiApiKey = key.trim()) }
+                if (settings.novelTranslateEnabled) translateRetryTick++
+            },
+            onUpdateGlossary = { updatedGlossary ->
+                vm.updateTranslationGlossary(manga.id, updatedGlossary)
+                translatedByChapter = emptyMap()
+                completedTranslationIds = emptySet()
+                prefetchStatus = null
                 if (settings.novelTranslateEnabled) translateRetryTick++
             },
             onClearCache = {
@@ -2201,10 +2214,12 @@ private fun NovelTranslateDialog(
     detectedLang: String?,
     statusMessage: String?,
     errorMessage: String?,
+    glossary: Map<String, String>,
     onToggleEnabled: (Boolean) -> Unit,
     onSelectSource: (String) -> Unit,
     onSelectMode: (String) -> Unit,
     onSaveGeminiKey: (String) -> Unit,
+    onUpdateGlossary: (Map<String, String>) -> Unit,
     onClearCache: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -2214,6 +2229,9 @@ private fun NovelTranslateDialog(
     var busyLang by remember { mutableStateOf<String?>(null) }
     var packError by remember { mutableStateOf<String?>(null) }
     var keyDraft by remember { mutableStateOf("") }
+    var showGlossary by remember { mutableStateOf(glossary.isNotEmpty()) }
+    var glossarySourceDraft by remember { mutableStateOf("") }
+    var glossaryTargetDraft by remember { mutableStateOf("") }
     var showOfflinePacks by remember(translateMode) {
         mutableStateOf(translateMode == NovelTranslator.MODE_OFFLINE)
     }
@@ -2420,6 +2438,102 @@ private fun NovelTranslateDialog(
                                 text = label,
                                 selected = sourceLang == code
                             ) { onSelectSource(code) }
+                        }
+                    }
+
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { showGlossary = !showGlossary }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "glossary · name lock (${glossary.size})",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 8.sp,
+                            color = palette.cardTextSoft
+                        )
+                        Text(
+                            if (showGlossary) "hide" else "edit",
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 7.sp,
+                            color = LocalAccent.current
+                        )
+                    }
+
+                    if (showGlossary) {
+                        Text(
+                            "Lock character names, sects, or skills so KR/CN → EN never drifts across chapters.",
+                            fontFamily = QuicksandFamily,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = palette.cardTextSoft
+                        )
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PixelTextField(
+                                value = glossarySourceDraft,
+                                onValueChange = { glossarySourceDraft = it },
+                                placeholder = "KR/CN term",
+                                modifier = Modifier.weight(1f)
+                            )
+                            PixelTextField(
+                                value = glossaryTargetDraft,
+                                onValueChange = { glossaryTargetDraft = it },
+                                placeholder = "English",
+                                modifier = Modifier.weight(1f)
+                            )
+                            PixelButton(
+                                text = "+",
+                                enabled = glossarySourceDraft.trim().isNotBlank() && glossaryTargetDraft.trim().isNotBlank()
+                            ) {
+                                val next = glossary.toMutableMap()
+                                next[glossarySourceDraft.trim()] = glossaryTargetDraft.trim()
+                                onUpdateGlossary(next)
+                                glossarySourceDraft = ""
+                                glossaryTargetDraft = ""
+                            }
+                        }
+                        if (glossary.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                glossary.entries.forEach { (srcTerm, dstTerm) ->
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(palette.chipBg)
+                                            .border(1.5.dp, palette.border, RoundedCornerShape(8.dp))
+                                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "$srcTerm  →  $dstTerm",
+                                            fontFamily = QuicksandFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            color = palette.cardText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButtonPixel(
+                                            icon = Icons.Default.Close,
+                                            contentDescription = "Remove glossary entry",
+                                            accent = Mist,
+                                            size = 24.dp
+                                        ) {
+                                            val next = glossary.toMutableMap()
+                                            next.remove(srcTerm)
+                                            onUpdateGlossary(next)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 

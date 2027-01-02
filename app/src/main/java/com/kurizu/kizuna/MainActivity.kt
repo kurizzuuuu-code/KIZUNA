@@ -30,6 +30,7 @@ import com.kurizu.kizuna.ui.theme.KizunaTheme
 class MainActivity : ComponentActivity() {
 
     private var pendingImport by mutableStateOf<Uri?>(null)
+    private var pendingAuthUri by mutableStateOf<Uri?>(null)
     private var pendingOpenUpdate by mutableStateOf(false)
     private var openUpdatesTick by mutableIntStateOf(0)
 
@@ -39,11 +40,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
-        pendingImport = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data
-        pendingOpenUpdate = intent?.getBooleanExtra(com.kurizu.kizuna.data.AppUpdater.EXTRA_OPEN_UPDATE, false) == true
-        if (intent?.getBooleanExtra(com.kurizu.kizuna.data.LibraryUpdateWorker.EXTRA_OPEN_UPDATES, false) == true) {
-            openUpdatesTick++
-        }
+        handleIncomingIntent(intent)
         setContent {
             val vm: KizunaViewModel = viewModel()
             val state by vm.state.collectAsStateWithLifecycle()
@@ -66,6 +63,12 @@ class MainActivity : ComponentActivity() {
                 pendingImport?.let { uri ->
                     pendingImport = null
                     vm.importFileUri(uri)
+                }
+            }
+            LaunchedEffect(pendingAuthUri) {
+                pendingAuthUri?.let { uri ->
+                    pendingAuthUri = null
+                    vm.handleTrackerAuthUri(uri)
                 }
             }
             LaunchedEffect(pendingOpenUpdate) {
@@ -120,7 +123,19 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.action == Intent.ACTION_VIEW) pendingImport = intent.data
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.action == Intent.ACTION_VIEW) {
+            val data = intent.data
+            if (data != null && data.scheme == "kizuna" && data.host == "auth") {
+                pendingAuthUri = data
+            } else if (data != null) {
+                pendingImport = data
+            }
+        }
         if (intent.getBooleanExtra(com.kurizu.kizuna.data.AppUpdater.EXTRA_OPEN_UPDATE, false)) {
             pendingOpenUpdate = true
         }

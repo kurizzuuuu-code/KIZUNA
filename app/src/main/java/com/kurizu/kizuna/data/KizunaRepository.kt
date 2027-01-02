@@ -505,6 +505,10 @@ class KizunaRepository(private val context: Context) {
         current.copy(library = current.library.map { if (it.id == manga.id) manga else it })
     }
 
+    suspend fun updateMangaById(mangaId: String, transform: (Manga) -> Manga) = update { current ->
+        current.copy(library = current.library.map { if (it.id == mangaId) transform(it) else it })
+    }
+
     /**
      * Atomically merges freshly scanned chapter lists into the LIVE library state inside the
      * repository lock so reading progress, downloads, categories, or status edits made during a

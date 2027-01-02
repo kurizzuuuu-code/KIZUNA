@@ -243,6 +243,8 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        com.kurizu.kizuna.data.DownloadServiceBridge.onTogglePause = { togglePauseDownloads() }
+        com.kurizu.kizuna.data.DownloadServiceBridge.onCancelAll = { cancelAllDownloads() }
         viewModelScope.launch {
             refreshStorage()
             extensionManager.reloadInstalled()
@@ -535,7 +537,12 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------------------------------------------------------- reading
 
     fun markRead(mangaId: String, chapterId: String, read: Boolean) {
-        viewModelScope.launch { repo.markRead(mangaId, chapterId, read) }
+        viewModelScope.launch {
+            repo.markRead(mangaId, chapterId, read)
+            if (read && state.value.settings.trackingAuto) {
+                syncMangaTrackers(mangaId, silent = true)
+            }
+        }
     }
 
     fun markAllRead(mangaId: String) {
@@ -573,6 +580,9 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 markRead = markRead,
                 recordHistory = !settings.incognito
             )
+            if (finished && settings.trackingAuto && !settings.incognito) {
+                syncMangaTrackers(mangaId, silent = true)
+            }
             if (finished && settings.removeAfterRead) {
                 val manga = state.value.library.firstOrNull { it.id == mangaId }
                 val chapter = manga?.chapters?.firstOrNull { it.id == chapterId }
@@ -1157,7 +1167,8 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                                                         isNovel = manga.isNovel,
                                                         newCount = preview.addedCount,
                                                         latestChapterTitle = newestTitle,
-                                                        latestChapterKey = newestKey
+                                                        latestChapterKey = newestKey,
+                                                        coverUrl = manga.cover
                                                     )
                                                 }
                                             }
@@ -1206,7 +1217,8 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                                 isNovel = liveManga.isNovel,
                                 newCount = merged.addedCount,
                                 latestChapterTitle = newestTitle,
-                                latestChapterKey = newestKey
+                                latestChapterKey = newestKey,
+                                coverUrl = liveManga.cover
                             )
                         )
                         merged.addedChapters
@@ -1476,7 +1488,24 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     fun togglePauseDownloads() {
         val next = !_downloadsPaused.value
         _downloadsPaused.value = next
-        _downloads.update { it?.copy(paused = next) }
+        _downloads.update { cur ->
+            val updated = cur?.copy(paused = next)
+            if (updated != null) {
+                com.kurizu.kizuna.data.DownloadForegroundService.syncProgress(
+                    context = getApplication(),
+                    mangaTitle = updated.mangaTitle,
+                    chapterTitle = updated.currentChapterTitle,
+                    completed = updated.completedChapters,
+                    total = updated.totalChapters,
+                    page = updated.currentPage,
+                    totalPages = updated.totalPages,
+                    queued = updated.queuedItems.size,
+                    paused = next,
+                    force = true
+                )
+            }
+            updated
+        }
         _message.tryEmit(if (next) "Downloads paused." else "Downloads resumed.")
     }
 
@@ -1524,6 +1553,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
         downloadJob?.cancel()
         downloadJob = null
         _downloads.value = null
+        com.kurizu.kizuna.data.DownloadForegroundService.stop(getApplication())
         _message.tryEmit("Downloads cancelled.")
     }
 
@@ -1638,7 +1668,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     synchronized(downloadLock) {
                         if (cancelledActiveChapterId == chapterId) cancelledActiveChapterId = null
-                        _downloads.value = DownloadProgress(
+                        val prog = DownloadProgress(
                             mangaId = manga.id,
                             mangaTitle = manga.title,
                             currentChapterId = chapter.id,
@@ -1649,6 +1679,19 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                             totalPages = chapter.pageCountHint,
                             queuedItems = downloadQueue.toList(),
                             paused = _downloadsPaused.value
+                        )
+                        _downloads.value = prog
+                        com.kurizu.kizuna.data.DownloadForegroundService.syncProgress(
+                            context = getApplication(),
+                            mangaTitle = prog.mangaTitle,
+                            chapterTitle = prog.currentChapterTitle,
+                            completed = prog.completedChapters,
+                            total = prog.totalChapters,
+                            page = prog.currentPage,
+                            totalPages = prog.totalPages,
+                            queued = prog.queuedItems.size,
+                            paused = prog.paused,
+                            force = true
                         )
                     }
                     var chapterOk = false
@@ -1687,6 +1730,7 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 activeDownloadCalls.forEach { runCatching { it.cancel() } }
                 activeDownloadCalls.clear()
                 _downloads.value = null
+                com.kurizu.kizuna.data.DownloadForegroundService.stop(getApplication())
                 activeChapterJob = null
                 downloadJob = null
             }
@@ -1696,7 +1740,19 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     private fun updateDownloadPageProgress(chapterId: String, done: Int, total: Int) {
         val current = _downloads.value ?: return
         if (current.currentChapterId == chapterId) {
-            _downloads.value = current.copy(currentPage = done, totalPages = total)
+            val next = current.copy(currentPage = done, totalPages = total)
+            _downloads.value = next
+            com.kurizu.kizuna.data.DownloadForegroundService.syncProgress(
+                context = getApplication(),
+                mangaTitle = next.mangaTitle,
+                chapterTitle = next.currentChapterTitle,
+                completed = next.completedChapters,
+                total = next.totalChapters,
+                page = next.currentPage,
+                totalPages = next.totalPages,
+                queued = next.queuedItems.size,
+                paused = next.paused
+            )
         }
     }
 
@@ -3961,11 +4017,12 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                     File(getApplication<Application>().filesDir, "library/${old.id}/offline").deleteRecursively()
                 }
 
+                val keepCustomCover = old.cover.contains("custom_cover_") && File(old.cover).isFile
                 val migrated = old.copy(
                     title = fetched.title.ifBlank { old.title },
                     author = fetched.author.ifBlank { old.author },
                     description = fetched.description.ifBlank { old.description },
-                    cover = fetched.cover.ifBlank { old.cover },
+                    cover = if (keepCustomCover) old.cover else fetched.cover.ifBlank { old.cover },
                     source = fetched.source,
                     remoteId = fetched.remoteId,
                     tags = fetched.tags.ifEmpty { old.tags },
@@ -3981,6 +4038,294 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
                 _message.emit(friendlyError(t))
             } finally {
                 _busy.value = null
+            }
+        }
+    }
+
+    // ------------------------------------------------- glossary & metadata
+
+    fun showToast(text: String) {
+        _message.tryEmit(text)
+    }
+
+    fun updateTranslationGlossary(mangaId: String, glossary: Map<String, String>) {
+        val cleaned = glossary.entries
+            .map { it.key.trim() to it.value.trim() }
+            .filter { it.first.isNotBlank() && it.second.isNotBlank() }
+            .toMap()
+        viewModelScope.launch {
+            repo.updateMangaById(mangaId) { it.copy(translationGlossary = cleaned) }
+            com.kurizu.kizuna.data.NovelTranslator.clearCacheForManga(getApplication(), mangaId)
+            _message.emit("Glossary saved (${cleaned.size} term${if (cleaned.size == 1) "" else "s"}) ♡")
+        }
+    }
+
+    fun updateMangaMetadata(
+        mangaId: String,
+        title: String,
+        author: String,
+        description: String,
+        tags: List<String>,
+        coverUrl: String,
+        pickedCoverUri: Uri? = null
+    ) {
+        viewModelScope.launch {
+            val existing = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            var resolvedCover = coverUrl.trim().ifBlank { existing.cover }
+            if (pickedCoverUri != null) {
+                val savedPath = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val dir = File(getApplication<Application>().filesDir, "library/$mangaId").apply { mkdirs() }
+                        dir.listFiles()?.filter { it.name.startsWith("custom_cover_") }?.forEach { it.delete() }
+                        val dest = File(dir, "custom_cover_${System.currentTimeMillis()}.jpg")
+                        getApplication<Application>().contentResolver.openInputStream(pickedCoverUri)?.use { input ->
+                            dest.outputStream().use { out -> input.copyTo(out) }
+                        }
+                        dest.takeIf { it.isFile && it.length() > 0L }?.absolutePath
+                    }.getOrNull()
+                }
+                if (savedPath != null) {
+                    resolvedCover = savedPath
+                } else {
+                    _message.emit("Couldn't read the selected cover image.")
+                }
+            }
+            val cleanTitle = title.trim().ifBlank { existing.title }
+            val cleanAuthor = author.trim()
+            val cleanDesc = description.trim()
+            val cleanTags = tags.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(16)
+            repo.updateMangaById(mangaId) { cur ->
+                cur.copy(
+                    title = cleanTitle,
+                    author = cleanAuthor,
+                    description = cleanDesc,
+                    tags = cleanTags,
+                    cover = resolvedCover
+                )
+            }
+            refreshStorage()
+            _message.emit("Updated “$cleanTitle” ♡")
+        }
+    }
+
+    fun sendTestUpdateNotification() {
+        viewModelScope.launch {
+            val sample = state.value.library
+                .sortedWith(compareByDescending<Manga> { it.isNovel }.thenByDescending { it.latestAt })
+                .let { lib ->
+                    val mangas = lib.filter { !it.isNovel }.take(2)
+                    val novels = lib.filter { it.isNovel }.take(2)
+                    (mangas + novels).ifEmpty { lib.take(4) }
+                }
+                .map { m ->
+                    val latest = m.latestChapter
+                    com.kurizu.kizuna.data.UpdatedTitleSummary(
+                        mangaId = m.id,
+                        title = m.title,
+                        isNovel = m.isNovel,
+                        newCount = 1,
+                        latestChapterTitle = latest?.title ?: "Chapter 1",
+                        latestChapterKey = latest?.let { com.kurizu.kizuna.data.canonicalChapterKey(it) } ?: "test",
+                        coverUrl = m.cover
+                    )
+                }
+            if (sample.isEmpty()) {
+                _message.emit("Add a manga or novel to your shelf first to preview notifications.")
+                return@launch
+            }
+            LibraryUpdateWorker.postUpdateNotification(getApplication(), sample, forceShow = true)
+            _message.emit("Sent expandable notification preview — pull down to check it ♡")
+        }
+    }
+
+    // ----------------------------------------- AniList & MyAnimeList sync
+
+    fun connectAniListToken(token: String, clientId: String = "") {
+        viewModelScope.launch {
+            _busy.value = "verifying AniList..."
+            try {
+                val res = com.kurizu.kizuna.data.TrackerManager.verifyAniListToken(token)
+                res.onSuccess { username ->
+                    val cleanTok = token.trim().removePrefix("Bearer ").trim()
+                    updateSettings {
+                        it.copy(
+                            trackAniList = true,
+                            aniListToken = cleanTok,
+                            aniListUsername = username,
+                            aniListClientId = clientId.trim().ifBlank { it.aniListClientId }
+                        )
+                    }
+                    _message.emit("Connected AniList as @$username ♡")
+                }.onFailure { err ->
+                    _message.emit(friendlyError(err))
+                }
+            } finally {
+                _busy.value = null
+            }
+        }
+    }
+
+    fun disconnectAniList() {
+        updateSettings {
+            it.copy(trackAniList = false, aniListToken = "", aniListUsername = "")
+        }
+        _message.tryEmit("Disconnected AniList.")
+    }
+
+    fun connectMalToken(token: String, clientId: String = "") {
+        viewModelScope.launch {
+            _busy.value = "verifying MyAnimeList..."
+            try {
+                val res = com.kurizu.kizuna.data.TrackerManager.verifyMalToken(token)
+                res.onSuccess { username ->
+                    val cleanTok = token.trim().removePrefix("Bearer ").trim()
+                    updateSettings {
+                        it.copy(
+                            trackMal = true,
+                            malToken = cleanTok,
+                            malUsername = username,
+                            malClientId = clientId.trim().ifBlank { it.malClientId }
+                        )
+                    }
+                    _message.emit("Connected MyAnimeList as @$username ♡")
+                }.onFailure { err ->
+                    _message.emit(friendlyError(err))
+                }
+            } finally {
+                _busy.value = null
+            }
+        }
+    }
+
+    fun disconnectMal() {
+        updateSettings {
+            it.copy(trackMal = false, malToken = "", malUsername = "")
+        }
+        _message.tryEmit("Disconnected MyAnimeList.")
+    }
+
+    fun handleTrackerAuthUri(uri: Uri) {
+        val path = uri.path.orEmpty().lowercase()
+        if (path.contains("anilist")) {
+            val fragment = uri.fragment.orEmpty()
+            val token = fragment.split('&')
+                .mapNotNull { part ->
+                    val kv = part.split('=', limit = 2)
+                    if (kv.size == 2 && kv[0] == "access_token") kv[1] else null
+                }
+                .firstOrNull()
+                ?: uri.getQueryParameter("access_token")
+            if (!token.isNullOrBlank()) {
+                connectAniListToken(token)
+            } else {
+                _message.tryEmit("AniList sign-in did not return a token.")
+            }
+        } else if (path.contains("mal")) {
+            val code = uri.getQueryParameter("code")
+            val verifier = com.kurizu.kizuna.data.TrackerManager.pendingMalCodeVerifier
+            val clientId = state.value.settings.malClientId
+            if (!code.isNullOrBlank() && !verifier.isNullOrBlank() && clientId.isNotBlank()) {
+                viewModelScope.launch {
+                    _busy.value = "finishing MAL sign-in..."
+                    val exchanged = com.kurizu.kizuna.data.TrackerManager.exchangeMalCode(clientId, code, verifier)
+                    _busy.value = null
+                    exchanged.onSuccess { tok -> connectMalToken(tok, clientId) }
+                        .onFailure { _message.emit(friendlyError(it)) }
+                }
+            } else {
+                _message.tryEmit("Could not finish MAL sign-in — try pasting your access token.")
+            }
+        }
+    }
+
+    suspend fun searchTracker(
+        service: String,
+        query: String,
+        isNovel: Boolean
+    ): Result<List<com.kurizu.kizuna.data.TrackerSearchResult>> {
+        val s = state.value.settings
+        return if (service == com.kurizu.kizuna.data.TrackerManager.SERVICE_MAL) {
+            com.kurizu.kizuna.data.TrackerManager.searchMal(query, s.malToken, s.malClientId)
+        } else {
+            com.kurizu.kizuna.data.TrackerManager.searchAniList(query, isNovel, s.aniListToken)
+        }
+    }
+
+    fun bindTracker(mangaId: String, item: com.kurizu.kizuna.data.TrackerSearchResult) {
+        viewModelScope.launch {
+            repo.updateMangaById(mangaId) { m ->
+                if (item.service == com.kurizu.kizuna.data.TrackerManager.SERVICE_MAL) {
+                    m.copy(malId = item.remoteId, malTitle = item.title)
+                } else {
+                    m.copy(aniListId = item.remoteId, aniListTitle = item.title)
+                }
+            }
+            _message.emit("Linked to ${item.title} ♡")
+            syncMangaTrackers(mangaId, silent = false)
+        }
+    }
+
+    fun unbindTracker(mangaId: String, service: String) {
+        viewModelScope.launch {
+            repo.updateMangaById(mangaId) { m ->
+                if (service == com.kurizu.kizuna.data.TrackerManager.SERVICE_MAL) {
+                    m.copy(malId = 0, malTitle = "", malProgress = 0)
+                } else {
+                    m.copy(aniListId = 0, aniListTitle = "", aniListProgress = 0)
+                }
+            }
+            _message.emit("Unlinked tracker.")
+        }
+    }
+
+    fun syncMangaTrackers(mangaId: String, silent: Boolean = false) {
+        viewModelScope.launch {
+            val manga = state.value.library.firstOrNull { it.id == mangaId } ?: return@launch
+            val s = state.value.settings
+            val highestRead = manga.chapters
+                .filter { it.read }
+                .mapNotNull { ch ->
+                    ch.number.toDoubleOrNull()
+                        ?: com.kurizu.kizuna.data.extractChapterNumber(ch.title)?.toDoubleOrNull()
+                }
+                .maxOrNull()?.toInt()
+                ?: manga.readCount
+
+            val synced = mutableListOf<String>()
+            val errors = mutableListOf<String>()
+
+            if (manga.aniListId > 0 && s.aniListToken.isNotBlank()) {
+                val res = com.kurizu.kizuna.data.TrackerManager.syncAniListProgress(
+                    token = s.aniListToken,
+                    mediaId = manga.aniListId,
+                    chapterNum = highestRead,
+                    kizunaStatus = manga.status
+                )
+                res.onSuccess {
+                    repo.updateMangaById(mangaId) { it.copy(aniListProgress = highestRead) }
+                    synced += "AniList (Ch $highestRead)"
+                }.onFailure { errors += "AniList: ${it.message}" }
+            }
+
+            if (manga.malId > 0 && s.malToken.isNotBlank()) {
+                val res = com.kurizu.kizuna.data.TrackerManager.syncMalProgress(
+                    token = s.malToken,
+                    mangaId = manga.malId,
+                    chapterNum = highestRead,
+                    kizunaStatus = manga.status
+                )
+                res.onSuccess {
+                    repo.updateMangaById(mangaId) { it.copy(malProgress = highestRead) }
+                    synced += "MAL (Ch $highestRead)"
+                }.onFailure { errors += "MAL: ${it.message}" }
+            }
+
+            if (!silent) {
+                when {
+                    synced.isNotEmpty() -> _message.emit("Synced ${synced.joinToString(" · ")} ♡")
+                    errors.isNotEmpty() -> _message.emit(errors.first())
+                    else -> _message.emit("Connect AniList or MAL in Settings -> Tracking first.")
+                }
             }
         }
     }

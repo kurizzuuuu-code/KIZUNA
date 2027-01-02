@@ -42,7 +42,8 @@ data class UpdatedTitleSummary(
     val isNovel: Boolean,
     val newCount: Int,
     val latestChapterTitle: String,
-    val latestChapterKey: String = latestChapterTitle
+    val latestChapterKey: String = latestChapterTitle,
+    val coverUrl: String = ""
 )
 
 class LibraryUpdateWorker(
@@ -126,7 +127,8 @@ class LibraryUpdateWorker(
                         isNovel = liveManga.isNovel,
                         newCount = merged.addedCount,
                         latestChapterTitle = newestTitle,
-                        latestChapterKey = newestKey
+                        latestChapterKey = newestKey,
+                        coverUrl = liveManga.cover
                     )
                 )
             }
@@ -393,11 +395,16 @@ class LibraryUpdateWorker(
         }
 
         /**
-         * Posts a grouped Kizuna-themed Android notification for newly dropped manga & novel chapters.
-         * Deduplicates notified chapters so the same drop never buzzes or vibrates twice, and
-         * tapping opens the Updates tab directly.
+         * Posts an expandable Kizuna-themed Android notification for newly dropped manga & novel
+         * chapters. Uses DecoratedCustomViewStyle so Android renders the native expand down-arrow
+         * (`v`), revealing cover thumbnails + [MANGA]/[LN] badges for each updated title.
+         * Deduplicates notified chapters so the same drop never buzzes twice unless `forceShow`.
          */
-        fun postUpdateNotification(context: Context, updated: List<UpdatedTitleSummary>) {
+        suspend fun postUpdateNotification(
+            context: Context,
+            updated: List<UpdatedTitleSummary>,
+            forceShow: Boolean = false
+        ) {
             if (updated.isEmpty()) return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
@@ -406,18 +413,23 @@ class LibraryUpdateWorker(
             }
 
             // Filter out chapter drops we already alerted the user about so refreshes never re-buzz
-            val prefs = context.getSharedPreferences(NOTIF_PREFS, Context.MODE_PRIVATE)
-            val alreadyNotified = prefs.getStringSet(KEY_NOTIFIED_DROPS, emptySet())?.toMutableSet() ?: mutableSetOf()
-            val freshDrops = updated.filter { u ->
-                val fp = "${u.mangaId}|${u.latestChapterKey}"
-                fp !in alreadyNotified
+            val freshDrops = if (forceShow) {
+                updated
+            } else {
+                val prefs = context.getSharedPreferences(NOTIF_PREFS, Context.MODE_PRIVATE)
+                val alreadyNotified = prefs.getStringSet(KEY_NOTIFIED_DROPS, emptySet())?.toMutableSet() ?: mutableSetOf()
+                val filtered = updated.filter { u ->
+                    val fp = "${u.mangaId}|${u.latestChapterKey}"
+                    fp !in alreadyNotified
+                }
+                if (filtered.isEmpty()) return
+                filtered.forEach { u -> alreadyNotified += "${u.mangaId}|${u.latestChapterKey}" }
+                val trimmedSet = if (alreadyNotified.size > 200) {
+                    alreadyNotified.toList().takeLast(200).toSet()
+                } else alreadyNotified
+                prefs.edit().putStringSet(KEY_NOTIFIED_DROPS, trimmedSet).apply()
+                filtered
             }
-            if (freshDrops.isEmpty()) return
-            freshDrops.forEach { u -> alreadyNotified += "${u.mangaId}|${u.latestChapterKey}" }
-            val trimmedSet = if (alreadyNotified.size > 200) {
-                alreadyNotified.toList().takeLast(200).toSet()
-            } else alreadyNotified
-            prefs.edit().putStringSet(KEY_NOTIFIED_DROPS, trimmedSet).apply()
 
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -468,29 +480,129 @@ class LibraryUpdateWorker(
                 "${parts.joinToString(" · ")} — $names$more"
             }
 
-            val inbox = NotificationCompat.InboxStyle().setBigContentTitle(titleText)
-            freshDrops.take(6).forEach { u ->
-                val tag = if (u.isNovel) "[LN] " else ""
-                val chHint = u.latestChapterTitle.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
-                inbox.addLine("$tag${u.title} (+${u.newCount}$chHint)")
+            // Load compact cover thumbnails (up to 4) on IO so the expanded notification shows
+            // real manga & novel covers while staying well below Android's Binder IPC limit.
+            val topItems = freshDrops.take(4)
+            val thumbs = withContext(Dispatchers.IO) {
+                topItems.map { item -> loadNotificationThumb(context, item.coverUrl) }
             }
-            if (freshDrops.size > 6) {
-                inbox.setSummaryText("+${freshDrops.size - 6} more updated titles on Kizuna")
-            } else {
-                inbox.setSummaryText("Tap to read in Kizuna")
+            val fallbackIcon = runCatching {
+                android.graphics.BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
+            }.getOrNull()
+
+            val expanded = android.widget.RemoteViews(context.packageName, R.layout.notification_updates_expanded)
+            expanded.setTextViewText(R.id.notif_header, titleText)
+
+            val rowIds = intArrayOf(R.id.notif_row_0, R.id.notif_row_1, R.id.notif_row_2, R.id.notif_row_3)
+            val thumbIds = intArrayOf(R.id.notif_thumb_0, R.id.notif_thumb_1, R.id.notif_thumb_2, R.id.notif_thumb_3)
+            val tagIds = intArrayOf(R.id.notif_tag_0, R.id.notif_tag_1, R.id.notif_tag_2, R.id.notif_tag_3)
+            val titleIds = intArrayOf(R.id.notif_title_0, R.id.notif_title_1, R.id.notif_title_2, R.id.notif_title_3)
+            val subIds = intArrayOf(R.id.notif_sub_0, R.id.notif_sub_1, R.id.notif_sub_2, R.id.notif_sub_3)
+
+            topItems.forEachIndexed { idx, item ->
+                expanded.setViewVisibility(rowIds[idx], android.view.View.VISIBLE)
+                val bmp = thumbs.getOrNull(idx) ?: fallbackIcon
+                if (bmp != null) {
+                    expanded.setImageViewBitmap(thumbIds[idx], bmp)
+                } else {
+                    expanded.setImageViewResource(thumbIds[idx], R.mipmap.ic_launcher)
+                }
+                expanded.setTextViewText(tagIds[idx], if (item.isNovel) "LN" else "MANGA")
+                expanded.setInt(
+                    tagIds[idx],
+                    "setBackgroundResource",
+                    if (item.isNovel) R.drawable.notif_badge_novel else R.drawable.notif_badge_manga
+                )
+                expanded.setTextViewText(titleIds[idx], item.title)
+                val chHint = item.latestChapterTitle.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                expanded.setTextViewText(subIds[idx], "+${item.newCount} new$chHint")
             }
 
+            if (freshDrops.size > 4) {
+                expanded.setViewVisibility(R.id.notif_footer, android.view.View.VISIBLE)
+                expanded.setTextViewText(
+                    R.id.notif_footer,
+                    "+${freshDrops.size - 4} more updated title${if (freshDrops.size - 4 == 1) "" else "s"} · Tap to open Updates"
+                )
+            } else {
+                expanded.setViewVisibility(R.id.notif_footer, android.view.View.VISIBLE)
+                expanded.setTextViewText(R.id.notif_footer, "Tap to open Updates in Kizuna ♡")
+            }
+
+            val largeIcon = thumbs.firstOrNull() ?: fallbackIcon
             val notif = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle(titleText)
                 .setContentText(summaryText)
-                .setStyle(inbox)
-                .setOnlyAlertOnce(true)
+                .apply { if (largeIcon != null) setLargeIcon(largeIcon) }
+                .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+                .setCustomBigContentView(expanded)
+                .setOnlyAlertOnce(!forceShow)
                 .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build()
             runCatching { NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notif) }
+        }
+
+        private suspend fun loadNotificationThumb(context: Context, coverSrc: String): android.graphics.Bitmap? {
+            if (coverSrc.isBlank()) return null
+            val raw: android.graphics.Bitmap? = runCatching {
+                when {
+                    coverSrc.startsWith("http", ignoreCase = true) -> {
+                        val loader = coil.Coil.imageLoader(context)
+                        val req = coil.request.ImageRequest.Builder(context)
+                            .data(coverSrc)
+                            .size(120, 168)
+                            .scale(coil.size.Scale.FILL)
+                            .allowHardware(false)
+                            .build()
+                        val res = withTimeout(5_000L) { loader.execute(req) }
+                        val drawable = (res as? coil.request.SuccessResult)?.drawable
+                        (drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+                    }
+                    coverSrc.startsWith("asset:") -> {
+                        context.assets.open(coverSrc.removePrefix("asset:")).use {
+                            android.graphics.BitmapFactory.decodeStream(it)
+                        }
+                    }
+                    else -> {
+                        val file = java.io.File(coverSrc)
+                        if (!file.isFile) return@runCatching null
+                        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+                        val sample = maxOf(1, minOf(bounds.outWidth / 120, bounds.outHeight / 168))
+                        val opts = android.graphics.BitmapFactory.Options().apply {
+                            inSampleSize = sample
+                            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                        }
+                        android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts)
+                    }
+                }
+            }.getOrNull()
+            if (raw == null) return null
+            return cropAndRoundThumb(raw, targetW = 108, targetH = 150, radiusPx = 14f)
+        }
+
+        private fun cropAndRoundThumb(
+            src: android.graphics.Bitmap,
+            targetW: Int,
+            targetH: Int,
+            radiusPx: Float
+        ): android.graphics.Bitmap {
+            val out = android.graphics.Bitmap.createBitmap(targetW, targetH, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(out)
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+            val rectF = android.graphics.RectF(0f, 0f, targetW.toFloat(), targetH.toFloat())
+            val path = android.graphics.Path().apply { addRoundRect(rectF, radiusPx, radiusPx, android.graphics.Path.Direction.CW) }
+            canvas.clipPath(path)
+            val scale = maxOf(targetW.toFloat() / src.width.coerceAtLeast(1), targetH.toFloat() / src.height.coerceAtLeast(1))
+            val drawW = src.width * scale
+            val drawH = src.height * scale
+            val left = (targetW - drawW) / 2f
+            val top = (targetH - drawH) / 2f
+            canvas.drawBitmap(src, null, android.graphics.RectF(left, top, left + drawW, top + drawH), paint)
+            return out
         }
     }
 }

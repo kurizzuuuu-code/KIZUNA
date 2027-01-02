@@ -1,11 +1,16 @@
 package com.kurizu.kizuna.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -45,6 +50,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Language
@@ -55,6 +61,7 @@ import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -101,6 +108,8 @@ import com.kurizu.kizuna.data.RecommendationEngine
 import com.kurizu.kizuna.data.RemoteManga
 import com.kurizu.kizuna.data.RemoteRecommendation
 import com.kurizu.kizuna.data.ShelfRecommendation
+import com.kurizu.kizuna.data.TrackerManager
+import com.kurizu.kizuna.data.TrackerSearchResult
 import com.kurizu.kizuna.ui.components.CoverArt
 import com.kurizu.kizuna.ui.components.EmptyState
 import com.kurizu.kizuna.ui.components.IconButtonPixel
@@ -173,6 +182,8 @@ fun DetailScreen(
     var confirmDelete by remember { mutableStateOf(false) }
     var showCategories by remember { mutableStateOf(false) }
     var showMigrate by remember { mutableStateOf(false) }
+    var showEditMetadata by remember { mutableStateOf(false) }
+    var showTrackerDialog by remember { mutableStateOf(false) }
     var synopsisExpanded by remember(manga.id) { mutableStateOf(false) }
     var detailTab by remember(manga.id) { mutableStateOf("chapters") } // "chapters" or "gallery"
     var illustrations by remember(manga.id) { mutableStateOf<List<NovelIllustration>>(emptyList()) }
@@ -298,6 +309,22 @@ fun DetailScreen(
                         }
                     )
                     DropdownMenuItem(
+                        text = { DetailMenuText("edit cover & info") },
+                        leadingIcon = { Icon(Icons.Default.Edit, null, tint = LocalAccent.current) },
+                        onClick = {
+                            menuOpen = false
+                            showEditMetadata = true
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { DetailMenuText("track (AniList / MAL)") },
+                        leadingIcon = { Icon(Icons.Default.Sync, null, tint = Lime) },
+                        onClick = {
+                            menuOpen = false
+                            showTrackerDialog = true
+                        }
+                    )
+                    DropdownMenuItem(
                         text = { DetailMenuText("manage categories") },
                         leadingIcon = { Icon(Icons.Default.MenuBook, null, tint = Orchid) },
                         onClick = {
@@ -404,7 +431,16 @@ fun DetailScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
 
-        item { HeroCard(manga, state.categories, onSearchTag = onSearchTag, onSearchQuery = onSearchQuery) }
+        item {
+            HeroCard(
+                manga = manga,
+                categories = state.categories,
+                onSearchTag = onSearchTag,
+                onSearchQuery = onSearchQuery,
+                onEditCover = { showEditMetadata = true },
+                onOpenTrackers = { showTrackerDialog = true }
+            )
+        }
 
         item {
             Row(
@@ -1078,6 +1114,23 @@ fun DetailScreen(
         )
     }
 
+    if (showEditMetadata) {
+        EditMetadataDialog(
+            manga = manga,
+            vm = vm,
+            onDismiss = { showEditMetadata = false }
+        )
+    }
+
+    if (showTrackerDialog) {
+        TrackerBindDialog(
+            manga = manga,
+            settings = state.settings,
+            vm = vm,
+            onDismiss = { showTrackerDialog = false }
+        )
+    }
+
     if (confirmDelete) {
         val palette = LocalKizunaPalette.current
         AlertDialog(
@@ -1148,7 +1201,9 @@ private fun HeroCard(
     manga: Manga,
     categories: List<com.kurizu.kizuna.data.Category>,
     onSearchTag: (String) -> Unit = {},
-    onSearchQuery: (String) -> Unit = {}
+    onSearchQuery: (String) -> Unit = {},
+    onEditCover: () -> Unit = {},
+    onOpenTrackers: () -> Unit = {}
 ) {
     val palette = LocalKizunaPalette.current
     val categoryNames = manga.categoryIds.mapNotNull { id ->
@@ -1166,8 +1221,21 @@ private fun HeroCard(
                     .aspectRatio(0.68f)
                     .clip(RoundedCornerShape(12.dp))
                     .border(3.dp, palette.border, RoundedCornerShape(12.dp))
+                    .clickable(onClick = onEditCover)
             ) {
                 CoverArt(manga.cover, Modifier.fillMaxSize(), manga.title)
+                Box(
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Ink.copy(alpha = 0.78f))
+                        .border(1.dp, Lilac, RoundedCornerShape(6.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.Edit, "Edit cover", tint = Paper, modifier = Modifier.size(12.dp))
+                }
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -1181,6 +1249,40 @@ private fun HeroCard(
                         .clip(RoundedCornerShape(6.dp))
                         .clickable { onSearchQuery(manga.title) }
                 )
+                if (manga.aniListId > 0 || manga.malId > 0) {
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.clickable(onClick = onOpenTrackers)
+                    ) {
+                        if (manga.aniListId > 0) {
+                            Text(
+                                "AL · Ch ${manga.aniListProgress}",
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 7.sp,
+                                color = Ink,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(Lime)
+                                    .border(1.dp, Ink, RoundedCornerShape(5.dp))
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
+                        if (manga.malId > 0) {
+                            Text(
+                                "MAL · Ch ${manga.malProgress}",
+                                fontFamily = SilkscreenFamily,
+                                fontSize = 7.sp,
+                                color = Ink,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(Mist)
+                                    .border(1.dp, Ink, RoundedCornerShape(5.dp))
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
                 if (manga.author.isNotBlank()) {
                     Spacer(Modifier.height(3.dp))
                     Text(
@@ -1820,6 +1922,392 @@ private fun RecommendationPosterCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+@Composable
+private fun EditMetadataDialog(
+    manga: Manga,
+    vm: KizunaViewModel,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalKizunaPalette.current
+    var titleDraft by remember(manga.id) { mutableStateOf(manga.title) }
+    var authorDraft by remember(manga.id) { mutableStateOf(manga.author) }
+    var descDraft by remember(manga.id) { mutableStateOf(manga.description) }
+    var tagsDraft by remember(manga.id) { mutableStateOf(manga.tags.joinToString(", ")) }
+    var coverUrlDraft by remember(manga.id) { mutableStateOf(if (manga.cover.startsWith("http")) manga.cover else "") }
+    var pickedCoverUri by remember(manga.id) { mutableStateOf<Uri?>(null) }
+
+    val coverPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            pickedCoverUri = uri
+            coverUrlDraft = ""
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            WindowCard(
+                title = "edit.meta",
+                badge = "cover & info",
+                modifier = Modifier
+                    .widthIn(max = 440.dp)
+                    .fillMaxWidth()
+            ) {
+                Column(
+                    Modifier
+                        .heightIn(max = 560.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier
+                                .width(74.dp)
+                                .aspectRatio(0.68f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(InkSoft)
+                                .border(2.dp, palette.border, RoundedCornerShape(10.dp))
+                        ) {
+                            if (pickedCoverUri != null) {
+                                AsyncImage(
+                                    model = pickedCoverUri,
+                                    contentDescription = "New cover",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                CoverArt(
+                                    coverUrlDraft.trim().ifBlank { manga.cover },
+                                    Modifier.fillMaxSize(),
+                                    titleDraft
+                                )
+                            }
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            PixelButton(
+                                text = "pick from gallery",
+                                icon = Icons.Default.Image,
+                                accent = Mist,
+                                modifier = Modifier.fillMaxWidth()
+                            ) { coverPicker.launch("image/*") }
+                            PixelTextField(
+                                value = coverUrlDraft,
+                                onValueChange = {
+                                    coverUrlDraft = it
+                                    if (it.isNotBlank()) pickedCoverUri = null
+                                },
+                                placeholder = "or paste cover image URL...",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+
+                    Text("title", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                    PixelTextField(
+                        value = titleDraft,
+                        onValueChange = { titleDraft = it },
+                        placeholder = "Title",
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Text("author", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                    PixelTextField(
+                        value = authorDraft,
+                        onValueChange = { authorDraft = it },
+                        placeholder = "Author",
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Text("genres / tags (comma separated)", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                    PixelTextField(
+                        value = tagsDraft,
+                        onValueChange = { tagsDraft = it },
+                        placeholder = "Action, Fantasy, Romance",
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Text("synopsis", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                    PixelTextField(
+                        value = descDraft,
+                        onValueChange = { descDraft = it },
+                        placeholder = "Synopsis...",
+                        singleLine = false,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 84.dp)
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PixelButton(
+                            text = "cancel",
+                            accent = Mist,
+                            modifier = Modifier.weight(1f),
+                            onClick = onDismiss
+                        )
+                        PixelButton(
+                            text = "save",
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            val parsedTags = tagsDraft.split(',').map { it.trim() }.filter { it.isNotBlank() }
+                            vm.updateMangaMetadata(
+                                mangaId = manga.id,
+                                title = titleDraft,
+                                author = authorDraft,
+                                description = descDraft,
+                                tags = parsedTags,
+                                coverUrl = coverUrlDraft,
+                                pickedCoverUri = pickedCoverUri
+                            )
+                            onDismiss()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackerBindDialog(
+    manga: Manga,
+    settings: com.kurizu.kizuna.data.Settings,
+    vm: KizunaViewModel,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalKizunaPalette.current
+    val scope = rememberCoroutineScope()
+    var service by remember {
+        mutableStateOf(
+            if (settings.malToken.isNotBlank() && settings.aniListToken.isBlank()) {
+                TrackerManager.SERVICE_MAL
+            } else {
+                TrackerManager.SERVICE_ANILIST
+            }
+        )
+    }
+    var query by remember(manga.id) { mutableStateOf(manga.title) }
+    var searching by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var results by remember(service) { mutableStateOf<List<TrackerSearchResult>>(emptyList()) }
+
+    fun runSearch() {
+        val q = query.trim()
+        if (q.isBlank()) return
+        scope.launch {
+            searching = true
+            error = null
+            vm.searchTracker(service, q, manga.isNovel)
+                .onSuccess { results = it }
+                .onFailure { error = it.message ?: "Tracker search failed." }
+            searching = false
+        }
+    }
+
+    LaunchedEffect(service) {
+        if (service == TrackerManager.SERVICE_ANILIST || settings.malToken.isNotBlank() || settings.malClientId.isNotBlank()) {
+            runSearch()
+        }
+    }
+
+    val linkedId = if (service == TrackerManager.SERVICE_MAL) manga.malId else manga.aniListId
+    val linkedTitle = if (service == TrackerManager.SERVICE_MAL) manga.malTitle else manga.aniListTitle
+    val linkedProgress = if (service == TrackerManager.SERVICE_MAL) manga.malProgress else manga.aniListProgress
+    val isConnected = if (service == TrackerManager.SERVICE_MAL) settings.malToken.isNotBlank() else settings.aniListToken.isNotBlank()
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            WindowCard(
+                title = "tracker.sync",
+                badge = if (linkedId > 0) "linked" else "unlinked",
+                modifier = Modifier
+                    .widthIn(max = 440.dp)
+                    .fillMaxWidth()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        KizunaChip(
+                            text = if (manga.aniListId > 0) "AniList ✓" else "AniList",
+                            selected = service == TrackerManager.SERVICE_ANILIST
+                        ) { service = TrackerManager.SERVICE_ANILIST }
+                        KizunaChip(
+                            text = if (manga.malId > 0) "MyAnimeList ✓" else "MyAnimeList",
+                            selected = service == TrackerManager.SERVICE_MAL
+                        ) { service = TrackerManager.SERVICE_MAL }
+                    }
+
+                    if (!isConnected) {
+                        Text(
+                            if (service == TrackerManager.SERVICE_MAL) {
+                                "Connect your MyAnimeList account in Settings -> Tracking to search & sync."
+                            } else {
+                                "You can search & link AniList now; connect your token in Settings -> Tracking to push progress."
+                            },
+                            fontFamily = QuicksandFamily,
+                            fontSize = 11.sp,
+                            color = PinkHot
+                        )
+                    }
+
+                    if (linkedId > 0) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.cardBgDim)
+                                .border(2.dp, palette.border, RoundedCornerShape(10.dp))
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    linkedTitle.ifBlank { "#$linkedId" },
+                                    fontFamily = QuicksandFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = palette.cardText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "synced: Ch $linkedProgress · id #$linkedId",
+                                    fontFamily = SilkscreenFamily,
+                                    fontSize = 7.sp,
+                                    color = Orchid
+                                )
+                            }
+                            KizunaChip(text = "sync", selected = true) {
+                                vm.syncMangaTrackers(manga.id, silent = false)
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            KizunaChip(text = "unlink", selected = false) {
+                                vm.unbindTracker(manga.id, service)
+                            }
+                        }
+                    }
+
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PixelTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            placeholder = "Search title...",
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButtonPixel(
+                            icon = Icons.Default.Search,
+                            contentDescription = "Search tracker",
+                            accent = LocalAccent.current
+                        ) { runSearch() }
+                    }
+
+                    if (error != null) {
+                        Text(error.orEmpty(), fontFamily = QuicksandFamily, fontSize = 12.sp, color = PinkHot)
+                    }
+
+                    if (searching) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            KizunaLoadingMascot(size = 44.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("searching...", fontFamily = SilkscreenFamily, fontSize = 8.sp, color = palette.cardTextSoft)
+                        }
+                    } else if (results.isNotEmpty()) {
+                        LazyColumn(
+                            modifier = Modifier.heightIn(max = 260.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(results, key = { "${it.service}:${it.remoteId}" }) { item ->
+                                val isLinked = item.remoteId == linkedId
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (isLinked) LocalAccent.current.copy(alpha = 0.2f) else palette.cardBgDim)
+                                        .border(
+                                            if (isLinked) 2.5.dp else 1.5.dp,
+                                            if (isLinked) PinkHot else palette.border,
+                                            RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable { vm.bindTracker(manga.id, item) }
+                                        .padding(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .size(38.dp, 54.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(InkSoft)
+                                            .border(1.5.dp, palette.border, RoundedCornerShape(6.dp))
+                                    ) {
+                                        CoverArt(item.coverUrl, Modifier.fillMaxSize(), item.title)
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            item.title,
+                                            fontFamily = QuicksandFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            color = palette.cardText,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (item.subtitle.isNotBlank()) {
+                                            Text(
+                                                item.subtitle,
+                                                fontFamily = SilkscreenFamily,
+                                                fontSize = 7.sp,
+                                                color = palette.cardTextSoft,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    KizunaChip(
+                                        text = if (isLinked) "linked" else "link",
+                                        selected = isLinked
+                                    ) { vm.bindTracker(manga.id, item) }
+                                }
+                            }
+                        }
+                    }
+
+                    PixelButton("close", accent = Mist, modifier = Modifier.fillMaxWidth(), onClick = onDismiss)
+                }
+            }
         }
     }
 }

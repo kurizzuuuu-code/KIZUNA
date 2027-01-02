@@ -347,17 +347,28 @@ object GeminiCoWriter {
         model: String,
         sourceLangName: String,
         numberedParagraphs: List<Pair<Int, String>>,
-        previousContext: String = ""
+        previousContext: String = "",
+        glossary: Map<String, String> = emptyMap()
     ): Map<Int, String> {
         val cleanKey = apiKey.trim()
         if (cleanKey.isBlank()) throw IOException("Add your free Gemini API key in Novel Writer -> AI to use AI Literary translation.")
         if (numberedParagraphs.isEmpty()) return emptyMap()
 
+        val glossaryPrompt = if (glossary.isNotEmpty()) {
+            buildString {
+                appendLine()
+                appendLine("Mandatory Glossary (ALWAYS render these exact terms/names consistently):")
+                glossary.entries.take(60).forEach { (src, dst) ->
+                    append("- ").append(src).append(" -> ").appendLine(dst)
+                }
+            }
+        } else ""
+
         val systemPrompt = """
             Translate $sourceLangName webnovel paragraphs into fluent, idiomatic English fiction.
             - Natural grammar, tense, dialogue flow, and consistent pronouns/names.
             - Keep standard webnovel terms (pheromone, Alpha/Beta/Omega, mana, cultivation, system).
-            - Output ONLY `[N] translated text` for every input `[N]`. No merging, skipping, or notes.
+            - Output ONLY `[N] translated text` for every input `[N]`. No merging, skipping, or notes.$glossaryPrompt
         """.trimIndent()
 
         val userPrompt = buildString {

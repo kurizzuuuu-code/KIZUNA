@@ -355,6 +355,12 @@ fun UpdatesScreen(
                                         selected = false
                                     ) { vm.downloadAllNewUpdates() }
                                 }
+                                if (state.library.isNotEmpty()) {
+                                    KizunaChip(
+                                        text = "test alert",
+                                        selected = false
+                                    ) { vm.sendTestUpdateNotification() }
+                                }
                             }
 
                             if (scanState.recentDrops.isNotEmpty()) {

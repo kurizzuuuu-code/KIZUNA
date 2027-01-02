@@ -1174,51 +1174,203 @@ fun MoreScreen(
 
         // ------------------------------------------------------------ tracking
         item {
+            val trackerCtx = androidx.compose.ui.platform.LocalContext.current
+            var trackerConnectService by remember { mutableStateOf<String?>(null) }
+            var tokenDraft by remember { mutableStateOf("") }
+            var clientIdDraft by remember { mutableStateOf("") }
+            val connectedCount = listOf(settings.aniListToken.isNotBlank(), settings.malToken.isNotBlank()).count { it }
+
             WindowCard(
                 title = "tracking.cfg",
-                badge = if (settings.trackingAuto) "auto" else "manual",
+                badge = if (connectedCount > 0) "$connectedCount linked" else if (settings.trackingAuto) "auto" else "manual",
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    "Link Kizuna to the usual services. Login is handled by each service; toggles here mark the ones you use.",
+                    "Connect AniList or MyAnimeList to search, bind shelf titles, and auto-sync chapters as you read.",
                     fontFamily = QuicksandFamily,
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
                     color = palette.cardTextSoft
                 )
                 Spacer(Modifier.height(10.dp))
-                SettingToggle(
-                    title = "MyAnimeList",
-                    subtitle = "sync status and scores",
-                    checked = settings.trackMal
-                ) { vm.updateSettings { it.copy(trackMal = !it.trackMal) } }
-                SettingToggle(
-                    title = "AniList",
-                    subtitle = "sync progress automatically",
-                    checked = settings.trackAniList
-                ) { vm.updateSettings { it.copy(trackAniList = !it.trackAniList) } }
-                SettingToggle(
-                    title = "Kitsu",
-                    subtitle = "keep your Kitsu library current",
-                    checked = settings.trackKitsu
-                ) { vm.updateSettings { it.copy(trackKitsu = !it.trackKitsu) } }
-                SettingToggle(
-                    title = "MangaUpdates",
-                    subtitle = "update reading lists",
-                    checked = settings.trackMangaUpdates
-                ) { vm.updateSettings { it.copy(trackMangaUpdates = !it.trackMangaUpdates) } }
+
+                // AniList Account Row
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.cardBgDim)
+                        .border(1.5.dp, palette.border, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "AniList",
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = palette.cardText
+                        )
+                        Text(
+                            if (settings.aniListToken.isNotBlank()) {
+                                "connected as @${settings.aniListUsername.ifBlank { "user" }}"
+                            } else {
+                                "not connected · GraphQL sync"
+                            },
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 7.sp,
+                            color = if (settings.aniListToken.isNotBlank()) LocalAccent.current else palette.cardTextSoft
+                        )
+                    }
+                    if (settings.aniListToken.isNotBlank()) {
+                        KizunaChip(text = "disconnect", selected = false) { vm.disconnectAniList() }
+                    } else {
+                        KizunaChip(text = "connect", selected = true) {
+                            tokenDraft = ""
+                            clientIdDraft = settings.aniListClientId
+                            trackerConnectService = com.kurizu.kizuna.data.TrackerManager.SERVICE_ANILIST
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                // MyAnimeList Account Row
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.cardBgDim)
+                        .border(1.5.dp, palette.border, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "MyAnimeList",
+                            fontFamily = QuicksandFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = palette.cardText
+                        )
+                        Text(
+                            if (settings.malToken.isNotBlank()) {
+                                "connected as @${settings.malUsername.ifBlank { "user" }}"
+                            } else {
+                                "not connected · MAL v2 API sync"
+                            },
+                            fontFamily = SilkscreenFamily,
+                            fontSize = 7.sp,
+                            color = if (settings.malToken.isNotBlank()) LocalAccent.current else palette.cardTextSoft
+                        )
+                    }
+                    if (settings.malToken.isNotBlank()) {
+                        KizunaChip(text = "disconnect", selected = false) { vm.disconnectMal() }
+                    } else {
+                        KizunaChip(text = "connect", selected = true) {
+                            tokenDraft = ""
+                            clientIdDraft = settings.malClientId
+                            trackerConnectService = com.kurizu.kizuna.data.TrackerManager.SERVICE_MAL
+                        }
+                    }
+                }
+
                 Spacer(Modifier.height(8.dp))
                 SettingToggle(
                     title = "automatic tracking",
-                    subtitle = "push progress when a chapter is finished",
+                    subtitle = "push progress to linked AniList / MAL titles when a chapter finishes",
                     checked = settings.trackingAuto
                 ) { vm.updateSettings { it.copy(trackingAuto = !it.trackingAuto) } }
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    "Service logins arrive with the next sync build. Statuses still live locally.",
-                    fontFamily = GaeguFamily,
-                    fontSize = 15.sp,
+                    "Open any manga or light novel on your shelf -> menu (⋮) -> track (AniList / MAL) to bind it.",
+                    fontFamily = QuicksandFamily,
+                    fontSize = 11.sp,
                     color = palette.cardTextSoft
+                )
+            }
+
+            trackerConnectService?.let { svc ->
+                val isMal = svc == com.kurizu.kizuna.data.TrackerManager.SERVICE_MAL
+                val label = if (isMal) "MyAnimeList" else "AniList"
+                val redirectHint = if (isMal) com.kurizu.kizuna.data.TrackerManager.REDIRECT_URI_MAL
+                else com.kurizu.kizuna.data.TrackerManager.REDIRECT_URI_ANILIST
+                AlertDialog(
+                    onDismissRequest = { trackerConnectService = null },
+                    containerColor = palette.cardBg,
+                    title = {
+                        Text(
+                            "connect $label",
+                            fontFamily = ChangoFamily,
+                            fontSize = 20.sp,
+                            color = palette.cardText
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "Paste an access token directly, or enter your free $label OAuth Client ID (redirect URI: $redirectHint) to sign in via browser.",
+                                fontFamily = QuicksandFamily,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = palette.cardTextSoft
+                            )
+                            PixelTextField(
+                                value = clientIdDraft,
+                                onValueChange = { clientIdDraft = it },
+                                placeholder = "$label Client ID (optional for OAuth)",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (clientIdDraft.trim().isNotBlank()) {
+                                PixelButton(
+                                    text = "sign in via browser",
+                                    accent = Mist,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    val cid = clientIdDraft.trim()
+                                    val authUrl = if (isMal) {
+                                        vm.updateSettings { it.copy(malClientId = cid) }
+                                        val verifier = com.kurizu.kizuna.data.TrackerManager.generatePkceVerifier()
+                                        com.kurizu.kizuna.data.TrackerManager.malAuthUrl(cid, verifier)
+                                    } else {
+                                        vm.updateSettings { it.copy(aniListClientId = cid) }
+                                        com.kurizu.kizuna.data.TrackerManager.aniListAuthUrl(cid)
+                                    }
+                                    trackerConnectService = null
+                                    runCatching {
+                                        trackerCtx.startActivity(
+                                            android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(authUrl))
+                                        )
+                                    }
+                                }
+                            }
+                            PixelTextField(
+                                value = tokenDraft,
+                                onValueChange = { tokenDraft = it },
+                                placeholder = "or paste $label access token...",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            enabled = tokenDraft.trim().length >= 10,
+                            onClick = {
+                                val tok = tokenDraft.trim()
+                                val cid = clientIdDraft.trim()
+                                trackerConnectService = null
+                                if (isMal) vm.connectMalToken(tok, cid) else vm.connectAniListToken(tok, cid)
+                            }
+                        ) {
+                            Text("CONNECT", fontFamily = SilkscreenFamily, fontSize = 9.sp, color = LocalAccent.current)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { trackerConnectService = null }) {
+                            Text("CANCEL", fontFamily = SilkscreenFamily, fontSize = 9.sp, color = palette.cardTextSoft)
+                        }
+                    }
                 )
             }
         }

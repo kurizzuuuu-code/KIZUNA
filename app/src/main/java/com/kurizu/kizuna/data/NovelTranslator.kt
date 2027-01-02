@@ -180,13 +180,71 @@ object NovelTranslator {
         }
     }
 
+    private fun glossaryHash(glossary: Map<String, String>): String {
+        if (glossary.isEmpty()) return "g0"
+        val normalized = glossary.entries
+            .map { it.key.trim() to it.value.trim() }
+            .filter { it.first.isNotBlank() && it.second.isNotBlank() }
+            .sortedBy { it.first }
+        if (normalized.isEmpty()) return "g0"
+        val joined = normalized.joinToString("|") { "${it.first}=${it.second}" }
+        return "g${joined.hashCode().toUInt()}"
+    }
+
+    /**
+     * Replaces locked source terms (longest-first) with deterministic ASCII tokens so
+     * machine translators (Google NMT / ML Kit) preserve names/terms verbatim without mangling.
+     */
+    internal fun applyGlossaryPlaceholders(
+        text: String,
+        sortedEntries: List<Pair<String, String>>
+    ): Pair<String, List<Pair<String, String>>> {
+        if (sortedEntries.isEmpty()) return text to emptyList()
+        var out = text
+        val used = mutableListOf<Pair<String, String>>()
+        sortedEntries.forEachIndexed { idx, (src, dst) ->
+            if (out.contains(src)) {
+                val token = "KIZGL${idx}Z"
+                out = out.replace(src, " $token ")
+                used += token to dst
+            }
+        }
+        return out to used
+    }
+
+    internal fun restoreGlossaryPlaceholders(
+        text: String,
+        usedTokens: List<Pair<String, String>>
+    ): String {
+        if (usedTokens.isEmpty()) return text
+        var out = text
+        for ((token, dst) in usedTokens) {
+            out = Regex("""\b$token\b""", RegexOption.IGNORE_CASE).replace(out, Regex.escapeReplacement(dst))
+            // Fallback in case the translator attached punctuation directly without word boundary
+            if (out.contains(token, ignoreCase = true)) {
+                out = out.replace(token, dst, ignoreCase = true)
+            }
+        }
+        return out
+    }
+
+    private fun cleanSortedGlossary(glossary: Map<String, String>): List<Pair<String, String>> =
+        glossary.entries
+            .map { it.key.trim() to it.value.trim() }
+            .filter { it.first.isNotBlank() && it.second.isNotBlank() }
+            .sortedByDescending { it.first.length }
+
     private fun cacheFile(
         context: Context,
         mangaId: String,
         chapterId: String,
         langCode: String,
-        mode: String
-    ): File = File(context.cacheDir, "kizuna-novel-tr/$mangaId/${chapterId}_${langCode}_${mode}_$CACHE_VERSION.txt")
+        mode: String,
+        glossary: Map<String, String> = emptyMap()
+    ): File = File(
+        context.cacheDir,
+        "kizuna-novel-tr/$mangaId/${chapterId}_${langCode}_${mode}_${glossaryHash(glossary)}_$CACHE_VERSION.txt"
+    )
 
     fun clearCacheForManga(context: Context, mangaId: String) {
         File(context.cacheDir, "kizuna-novel-tr/$mangaId").deleteRecursively()
@@ -208,7 +266,8 @@ object NovelTranslator {
         chapterId: String,
         requestedLang: String,
         mode: String,
-        hasGeminiKey: Boolean
+        hasGeminiKey: Boolean,
+        glossary: Map<String, String> = emptyMap()
     ): Boolean {
         val eff = effectiveMode(mode, hasGeminiKey)
         val langs = when (requestedLang.lowercase()) {
@@ -216,7 +275,7 @@ object NovelTranslator {
             LANG_CHINESE -> listOf(LANG_CHINESE)
             else -> listOf(LANG_KOREAN, LANG_CHINESE)
         }
-        return langs.any { lang -> cacheFile(context, mangaId, chapterId, lang, eff).isFile }
+        return langs.any { lang -> cacheFile(context, mangaId, chapterId, lang, eff, glossary).isFile }
     }
 
     /**
@@ -404,6 +463,7 @@ object NovelTranslator {
         mode: String = MODE_ONLINE,
         geminiApiKey: String = "",
         geminiModel: String = "gemini-2.5-flash-lite",
+        glossary: Map<String, String> = emptyMap(),
         onProgress: (done: Int, total: Int, status: String) -> Unit = { _, _, _ -> },
         onPartialResult: (Pair<String, List<String>>) -> Unit = {}
     ): Pair<String, List<String>> = withContext(Dispatchers.IO) {
@@ -419,12 +479,13 @@ object NovelTranslator {
         }
 
         val effectiveMode = effectiveMode(mode, geminiApiKey.isNotBlank())
-        val lockKey = "$mangaId:$chapterId:$resolvedLang:$effectiveMode"
+        val gHash = glossaryHash(glossary)
+        val lockKey = "$mangaId:$chapterId:$resolvedLang:$effectiveMode:$gHash"
         val mutex = chapterLocks.getOrPut(lockKey) { Mutex() }
 
         mutex.withLock {
             // Fast path: disk cache hit (including if a background pre-translator just finished it!)
-            val cachedFile = cacheFile(context, mangaId, chapterId, resolvedLang, effectiveMode)
+            val cachedFile = cacheFile(context, mangaId, chapterId, resolvedLang, effectiveMode, glossary)
             if (cachedFile.isFile) {
                 val cached = runCatching { cachedFile.readText(Charsets.UTF_8).split(BLOCK_SEPARATOR) }.getOrNull()
                 if (cached != null && cached.size == blocks.size) {
@@ -439,6 +500,7 @@ object NovelTranslator {
                     resolvedLang = resolvedLang,
                     apiKey = geminiApiKey,
                     model = geminiModel,
+                    glossary = glossary,
                     onProgress = onProgress,
                     onPartialBlocks = { partial -> onPartialResult(resolvedLang to partial) }
                 )
@@ -446,6 +508,7 @@ object NovelTranslator {
                     translateOnlineGoogle(
                         blocks = blocks,
                         resolvedLang = resolvedLang,
+                        glossary = glossary,
                         onProgress = onProgress,
                         onPartialBlocks = { partial -> onPartialResult(resolvedLang to partial) }
                     )
@@ -455,7 +518,7 @@ object NovelTranslator {
                     if (isModelDownloaded(resolvedLang)) {
                         usedMode = MODE_OFFLINE
                         onProgress(0, blocks.size, "no internet · using offline pack...")
-                        translateOfflineMlKit(blocks, resolvedLang, onProgress)
+                        translateOfflineMlKit(blocks, resolvedLang, glossary, onProgress)
                     } else {
                         throw onlineErr
                     }
@@ -463,11 +526,12 @@ object NovelTranslator {
                 else -> translateOfflineMlKit(
                     blocks = blocks,
                     resolvedLang = resolvedLang,
+                    glossary = glossary,
                     onProgress = onProgress
                 )
             }
 
-            val outFile = cacheFile(context, mangaId, chapterId, resolvedLang, usedMode)
+            val outFile = cacheFile(context, mangaId, chapterId, resolvedLang, usedMode, glossary)
             runCatching {
                 outFile.parentFile?.mkdirs()
                 outFile.writeText(translatedBlocks.joinToString(BLOCK_SEPARATOR), Charsets.UTF_8)
@@ -483,12 +547,14 @@ object NovelTranslator {
     private suspend fun translateOnlineGoogle(
         blocks: List<String>,
         resolvedLang: String,
+        glossary: Map<String, String> = emptyMap(),
         onProgress: (done: Int, total: Int, status: String) -> Unit,
         onPartialBlocks: (List<String>) -> Unit = {}
     ): List<String> = coroutineScope {
         val result = blocks.toMutableList()
         val sl = if (resolvedLang == LANG_CHINESE) "zh-CN" else "ko"
         val langLabel = displayName(resolvedLang).lowercase()
+        val sortedGlossary = cleanSortedGlossary(glossary)
 
         val targets = blocks.indices.filter { i ->
             val t = blocks[i].trim()
@@ -521,18 +587,22 @@ object NovelTranslator {
         val jobs = batches.map { batchIndices ->
             async(Dispatchers.IO) {
                 gate.withPermit {
-                    val joined = batchIndices.joinToString("\n$ONLINE_SEP_MARKER\n") { idx ->
-                        blocks[idx].trim().replace("\r\n", "\n").replace('\n', ' ')
+                    val preparedBatch = batchIndices.map { idx ->
+                        val cleanSrc = blocks[idx].trim().replace("\r\n", "\n").replace('\n', ' ')
+                        idx to applyGlossaryPlaceholders(cleanSrc, sortedGlossary)
                     }
+                    val joined = preparedBatch.joinToString("\n$ONLINE_SEP_MARKER\n") { it.second.first }
                     val translatedJoined = callGoogleTranslate(sl, joined)
                     val parts = translatedJoined.split(splitRegex).map { it.trim() }
 
-                    val pairs: List<Pair<Int, String>> = if (parts.size == batchIndices.size) {
-                        batchIndices.mapIndexed { pos, blockIdx -> blockIdx to postProcessEnglish(parts[pos]) }
+                    val pairs: List<Pair<Int, String>> = if (parts.size == preparedBatch.size) {
+                        preparedBatch.mapIndexed { pos, (blockIdx, prep) ->
+                            blockIdx to postProcessEnglish(restoreGlossaryPlaceholders(parts[pos], prep.second))
+                        }
                     } else {
-                        batchIndices.map { blockIdx ->
-                            val single = callGoogleTranslate(sl, blocks[blockIdx].trim().replace('\n', ' '))
-                            blockIdx to postProcessEnglish(single)
+                        preparedBatch.map { (blockIdx, prep) ->
+                            val single = callGoogleTranslate(sl, prep.first)
+                            blockIdx to postProcessEnglish(restoreGlossaryPlaceholders(single, prep.second))
                         }
                     }
 
@@ -579,6 +649,7 @@ object NovelTranslator {
     private suspend fun translateOfflineMlKit(
         blocks: List<String>,
         resolvedLang: String,
+        glossary: Map<String, String> = emptyMap(),
         onProgress: (done: Int, total: Int, status: String) -> Unit
     ): List<String> {
         if (!isModelDownloaded(resolvedLang)) {
@@ -592,6 +663,7 @@ object NovelTranslator {
         val total = blocks.size
         val result = ArrayList<String>(total)
         val langLabel = displayName(resolvedLang).lowercase()
+        val sortedGlossary = cleanSortedGlossary(glossary)
 
         for (i in blocks.indices) {
             val raw = blocks[i]
@@ -603,12 +675,13 @@ object NovelTranslator {
             ) {
                 raw
             } else {
-                val prepped = preProcessSource(trimmed, resolvedLang)
+                val (withTokens, usedTokens) = applyGlossaryPlaceholders(trimmed, sortedGlossary)
+                val prepped = preProcessSource(withTokens, resolvedLang)
                 val mlOut = runCatching { translator.translate(prepped).awaitResult() }
                     .getOrElse { err ->
                         throw IOException("Offline $langLabel translation failed: ${err.message}", err)
                     }
-                postProcessEnglish(mlOut)
+                postProcessEnglish(restoreGlossaryPlaceholders(mlOut, usedTokens))
             }
             result += translated
             if (i % 3 == 0 || i == total - 1) {
@@ -623,12 +696,14 @@ object NovelTranslator {
         resolvedLang: String,
         apiKey: String,
         model: String,
+        glossary: Map<String, String> = emptyMap(),
         onProgress: (done: Int, total: Int, status: String) -> Unit,
         onPartialBlocks: (List<String>) -> Unit = {}
     ): List<String> = coroutineScope {
         val result = blocks.toMutableList()
         val langName = displayName(resolvedLang)
         val sl = if (resolvedLang == LANG_CHINESE) "zh-CN" else "ko"
+        val sortedGlossary = cleanSortedGlossary(glossary)
 
         // Collect indices that actually need translation (skip images & pure English)
         val targets = blocks.indices.filter { i ->
@@ -670,7 +745,8 @@ object NovelTranslator {
                         model = model,
                         sourceLangName = langName,
                         numberedParagraphs = batch,
-                        previousContext = leadContext
+                        previousContext = leadContext,
+                        glossary = glossary
                     )
                     val resolvedPairs = batch.map { (idx, original) ->
                         val tr = translatedMap[idx]
@@ -678,17 +754,19 @@ object NovelTranslator {
                             postProcessEnglish(tr)
                         } else {
                             // Fallback cleanly to cloud NMT or offline ML Kit if Gemini skipped one index
-                            runCatching { postProcessEnglish(callGoogleTranslate(sl, original)) }
-                                .getOrElse {
-                                    runCatching {
-                                        if (isModelDownloaded(resolvedLang)) {
-                                            val ml = translatorFor(resolvedLang)
-                                                .translate(preProcessSource(original, resolvedLang))
-                                                .awaitResult()
-                                            postProcessEnglish(ml)
-                                        } else original
-                                    }.getOrDefault(original)
-                                }
+                            val (withTokens, usedTokens) = applyGlossaryPlaceholders(original, sortedGlossary)
+                            runCatching {
+                                postProcessEnglish(restoreGlossaryPlaceholders(callGoogleTranslate(sl, withTokens), usedTokens))
+                            }.getOrElse {
+                                runCatching {
+                                    if (isModelDownloaded(resolvedLang)) {
+                                        val ml = translatorFor(resolvedLang)
+                                            .translate(preProcessSource(withTokens, resolvedLang))
+                                            .awaitResult()
+                                        postProcessEnglish(restoreGlossaryPlaceholders(ml, usedTokens))
+                                    } else original
+                                }.getOrDefault(original)
+                            }
                         }
                         idx to finalText
                     }

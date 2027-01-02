@@ -74,7 +74,16 @@ data class Manga(
     /** Novel Writer target total word goal (default 10,000 words). */
     val wordGoal: Int = 10_000,
     /** Novel Writer target words per chapter (default 1,500 words). */
-    val chapterWordGoal: Int = 1_500
+    val chapterWordGoal: Int = 1_500,
+    /** Per-novel translation glossary: source KR/CN term -> locked English translation. */
+    val translationGlossary: Map<String, String> = emptyMap(),
+    /** External tracker bindings (AniList & MyAnimeList). */
+    val aniListId: Int = 0,
+    val aniListTitle: String = "",
+    val aniListProgress: Int = 0,
+    val malId: Int = 0,
+    val malTitle: String = "",
+    val malProgress: Int = 0
 ) {
     val isNovel: Boolean get() = source == "epub" || source == "studio" || source.startsWith("novel:")
     val unreadCount: Int get() = chapters.count { !it.read }
@@ -193,6 +202,12 @@ data class Settings(
     val trackAniList: Boolean = false,
     val trackKitsu: Boolean = false,
     val trackMangaUpdates: Boolean = false,
+    val aniListToken: String = "",
+    val aniListUsername: String = "",
+    val aniListClientId: String = "",
+    val malToken: String = "",
+    val malUsername: String = "",
+    val malClientId: String = "",
 
     // --------------------------------------------------------------- advanced
     val incognito: Boolean = false,
