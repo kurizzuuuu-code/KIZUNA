@@ -54,6 +54,7 @@ class LibraryUpdateWorker(
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val app = applicationContext as? Application ?: return@withContext Result.success()
         val repo = KizunaRepository.get(app)
+        repo.awaitLoaded()
         val settings = repo.state.value.settings
         if (!settings.autoUpdateLibrary || settings.updateInterval == "manual") {
             return@withContext Result.success()

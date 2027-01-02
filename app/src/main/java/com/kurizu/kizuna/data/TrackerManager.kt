@@ -52,7 +52,7 @@ object TrackerManager {
     var pendingMalCodeVerifier: String? = null
 
     fun generatePkceVerifier(): String {
-        val chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+        val chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._"
         val rng = SecureRandom()
         return buildString(64) {
             repeat(64) { append(chars[rng.nextInt(chars.length)]) }

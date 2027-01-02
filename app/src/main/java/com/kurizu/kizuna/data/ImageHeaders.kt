@@ -18,6 +18,10 @@ object ImageHeaders {
 
     private val byUrl = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
     private val byHost = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+    private val ioExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "kizuna-img-headers").apply { isDaemon = true }
+    }
+    private val persistScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
     private var prefs: SharedPreferences? = null
 
@@ -35,23 +39,26 @@ object ImageHeaders {
     )
 
     fun init(context: Context) {
-        val sp = context.applicationContext.getSharedPreferences("kizuna_image_headers", Context.MODE_PRIVATE)
-        prefs = sp
-        val raw = sp.getString("by_host", null) ?: return
-        runCatching {
-            val root = JSONObject(raw)
-            val hosts = root.keys()
-            while (hosts.hasNext()) {
-                val host = hosts.next()
-                val obj = root.optJSONObject(host) ?: continue
-                val map = mutableMapOf<String, String>()
-                val keys = obj.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    val v = obj.optString(k)
-                    if (k in allowed && v.isNotBlank()) map[k] = v
+        val appCtx = context.applicationContext
+        ioExecutor.execute {
+            val sp = appCtx.getSharedPreferences("kizuna_image_headers", Context.MODE_PRIVATE)
+            prefs = sp
+            val raw = sp.getString("by_host", null) ?: return@execute
+            runCatching {
+                val root = JSONObject(raw)
+                val hosts = root.keys()
+                while (hosts.hasNext()) {
+                    val host = hosts.next()
+                    val obj = root.optJSONObject(host) ?: continue
+                    val map = mutableMapOf<String, String>()
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = obj.optString(k)
+                        if (k in allowed && v.isNotBlank()) map[k] = v
+                    }
+                    if (map.isNotEmpty()) byHost.putIfAbsent(host, map)
                 }
-                if (map.isNotEmpty()) byHost[host] = map
             }
         }
     }
@@ -66,7 +73,7 @@ object ImageHeaders {
                 persistNeeded = true
             }
             byUrl[normalize(url)] = map
-            if (persistNeeded) persistHosts()
+            if (persistNeeded) schedulePersistHosts()
         }
     }
 
@@ -80,19 +87,26 @@ object ImageHeaders {
     fun clear() {
         byUrl.clear()
         byHost.clear()
-        prefs?.edit()?.remove("by_host")?.apply()
+        ioExecutor.execute {
+            prefs?.edit()?.remove("by_host")?.apply()
+        }
     }
 
-    private fun persistHosts() {
-        val sp = prefs ?: return
-        runCatching {
-            val root = JSONObject()
-            byHost.entries.take(150).forEach { (host, map) ->
-                val obj = JSONObject()
-                map.forEach { (k, v) -> obj.put(k, v) }
-                root.put(host, obj)
+    private fun schedulePersistHosts() {
+        if (!persistScheduled.compareAndSet(false, true)) return
+        ioExecutor.execute {
+            runCatching { Thread.sleep(250L) }
+            persistScheduled.set(false)
+            val sp = prefs ?: return@execute
+            runCatching {
+                val root = JSONObject()
+                byHost.entries.take(150).forEach { (host, map) ->
+                    val obj = JSONObject()
+                    map.forEach { (k, v) -> obj.put(k, v) }
+                    root.put(host, obj)
+                }
+                sp.edit().putString("by_host", root.toString()).apply()
             }
-            sp.edit().putString("by_host", root.toString()).apply()
         }
     }
 

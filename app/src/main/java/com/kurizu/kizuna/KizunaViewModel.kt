@@ -124,6 +124,11 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     val extensionManager = ExtensionManager(app)
 
     val state: StateFlow<PersistedState> = repo.state
+    val repoLoaded: StateFlow<Boolean> = repo.loaded
+    @Volatile
+    private var initialStartupComplete = false
+    @Volatile
+    private var lastResumeAt = 0L
 
     private val _extensionBrowse = MutableStateFlow(BrowseUiState())
     val extensionBrowse = _extensionBrowse.asStateFlow()
@@ -245,12 +250,17 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     init {
         com.kurizu.kizuna.data.DownloadServiceBridge.onTogglePause = { togglePauseDownloads() }
         com.kurizu.kizuna.data.DownloadServiceBridge.onCancelAll = { cancelAllDownloads() }
-        viewModelScope.launch {
+        // Run ALL cold-start I/O, extension loading, WebView UA warm-up, header registration,
+        // and WorkManager scheduling on Dispatchers.IO so the Main Thread stays 100% responsive.
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.awaitLoaded()
             refreshStorage()
             extensionManager.reloadInstalled()
             registerLibraryCoverHeaders()
-            LibraryUpdateWorker.schedule(getApplication(), state.value.settings)
-            com.kurizu.kizuna.data.AutoBackupWorker.schedule(getApplication(), state.value.settings)
+            runCatching { LibraryUpdateWorker.schedule(getApplication(), state.value.settings) }
+            runCatching { com.kurizu.kizuna.data.AutoBackupWorker.schedule(getApplication(), state.value.settings) }
+            initialStartupComplete = true
+            lastResumeAt = System.currentTimeMillis()
             maybeAutoUpdate()
             checkForAppUpdate(silent = true)
         }
@@ -331,6 +341,10 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onAppResumed() {
+        if (!initialStartupComplete) return
+        val now = System.currentTimeMillis()
+        if (now - lastResumeAt < 3_000L) return
+        lastResumeAt = now
         reloadExtensions()
         if (state.value.settings.liveUpdateScanner) {
             maybeAutoUpdate()
@@ -620,14 +634,15 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
             val prev = state.value.settings
             val next = transform(prev)
             repo.setSettings(next)
-            if (prev.autoUpdateLibrary != next.autoUpdateLibrary ||
+            val scheduleUpdates = prev.autoUpdateLibrary != next.autoUpdateLibrary ||
                 prev.updateInterval != next.updateInterval ||
                 prev.updateWifiOnly != next.updateWifiOnly
-            ) {
-                LibraryUpdateWorker.schedule(getApplication(), next)
-            }
-            if (prev.autoBackupInterval != next.autoBackupInterval) {
-                com.kurizu.kizuna.data.AutoBackupWorker.schedule(getApplication(), next)
+            val scheduleBackup = prev.autoBackupInterval != next.autoBackupInterval
+            if (scheduleUpdates || scheduleBackup) {
+                withContext(Dispatchers.IO) {
+                    if (scheduleUpdates) runCatching { LibraryUpdateWorker.schedule(getApplication(), next) }
+                    if (scheduleBackup) runCatching { com.kurizu.kizuna.data.AutoBackupWorker.schedule(getApplication(), next) }
+                }
             }
         }
     }
@@ -2306,7 +2321,8 @@ class KizunaViewModel(app: Application) : AndroidViewModel(app) {
     // --------------------------------------------------------------- extensions
 
     fun reloadExtensions() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.awaitLoaded()
             extensionManager.reloadInstalled()
             registerLibraryCoverHeaders()
         }

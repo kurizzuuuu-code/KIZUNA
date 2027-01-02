@@ -82,12 +82,14 @@ class MainActivity : ComponentActivity() {
                 state.settings.ambientTrack,
                 state.settings.ambientVolume
             ) {
-                com.kurizu.kizuna.data.AmbientAudioPlayer.sync(
-                    context = this@MainActivity,
-                    enabled = state.settings.ambientEnabled,
-                    track = state.settings.ambientTrack,
-                    volume = state.settings.ambientVolume
-                )
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    com.kurizu.kizuna.data.AmbientAudioPlayer.sync(
+                        context = this@MainActivity,
+                        enabled = state.settings.ambientEnabled,
+                        track = state.settings.ambientTrack,
+                        volume = state.settings.ambientVolume
+                    )
+                }
             }
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->

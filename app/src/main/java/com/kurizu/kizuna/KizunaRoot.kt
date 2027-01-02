@@ -85,6 +85,7 @@ private val mainRoutes = setOf("library", "updates", "history", "browse", "more"
 @Composable
 fun KizunaRoot(vm: KizunaViewModel, openUpdatesTick: Int = 0) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val repoLoaded by vm.repoLoaded.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val updateScan by vm.updateScanState.collectAsStateWithLifecycle()
@@ -114,10 +115,16 @@ fun KizunaRoot(vm: KizunaViewModel, openUpdatesTick: Int = 0) {
     var showExitDialog by remember { mutableStateOf(false) }
     var showNewNovelDialog by remember { mutableStateOf(false) }
     var showLaunchSplash by rememberSaveable { mutableStateOf(true) }
+    var minSplashElapsed by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(showLaunchSplash) {
+    LaunchedEffect(Unit) {
         if (showLaunchSplash) {
-            delay(1500)
+            delay(1200)
+            minSplashElapsed = true
+        }
+    }
+    LaunchedEffect(minSplashElapsed, repoLoaded) {
+        if (showLaunchSplash && minSplashElapsed && repoLoaded) {
             showLaunchSplash = false
         }
     }

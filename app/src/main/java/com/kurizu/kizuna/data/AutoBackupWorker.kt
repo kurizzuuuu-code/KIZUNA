@@ -28,6 +28,7 @@ class AutoBackupWorker(
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val app = applicationContext as? Application ?: return@withContext Result.success()
         val repo = KizunaRepository.get(app)
+        repo.awaitLoaded()
         val settings = repo.state.value.settings
         if (settings.autoBackupInterval == "off") return@withContext Result.success()
         runCatching {

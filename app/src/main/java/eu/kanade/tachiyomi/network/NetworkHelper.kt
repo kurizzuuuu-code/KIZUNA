@@ -81,7 +81,20 @@ class NetworkHelper(val context: Context) {
     val cloudflareClient: OkHttpClient
         get() = client
 
-    private val cachedUserAgent: String by lazy {
+    private val fallbackUserAgent: String by lazy {
+        "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE ?: "13"}; ${Build.MODEL ?: "Mobile"}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+    }
+
+    @Volatile
+    private var resolvedUserAgent: String? = null
+
+    fun defaultUserAgentProvider(): String {
+        resolvedUserAgent?.let { return it }
+        // Never invoke WebSettings.getDefaultUserAgent() on the Main Thread: on cold starts
+        // and right after app updates it initializes Chromium WebView synchronously (2-6s ANR!).
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return fallbackUserAgent
+        }
         val raw = runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull().orEmpty()
         // Strip Android WebView tokens (`; wv` and `Version/4.0`) that Madara / Cloudflare WAFs
         // immediately reject — matching Mihon's clean browser User-Agent behavior.
@@ -90,9 +103,9 @@ class NetworkHelper(val context: Context) {
             .replace(Regex("\\bVersion/\\d+(?:\\.\\d+)*\\s*", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\s{2,}"), " ")
             .trim()
-        cleaned.takeIf { it.isNotBlank() && it.contains("Mozilla/", ignoreCase = true) }
-            ?: "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE ?: "13"}; ${Build.MODEL ?: "Mobile"}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        val chosen = cleaned.takeIf { it.isNotBlank() && it.contains("Mozilla/", ignoreCase = true) }
+            ?: fallbackUserAgent
+        resolvedUserAgent = chosen
+        return chosen
     }
-
-    fun defaultUserAgentProvider(): String = cachedUserAgent
 }
